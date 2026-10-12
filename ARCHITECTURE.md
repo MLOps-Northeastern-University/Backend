@@ -35,7 +35,7 @@ _Owner: TBD · Decide by: TBD_
 |---|---|---|
 | PostgreSQL | Reliable, relational, managed on GCP (Cloud SQL) | Large time-series tables need careful indexing |
 | PostgreSQL + TimescaleDB | Same SQL, plus fast time-series queries | Not offered on Cloud SQL, so we'd self-host or use Timescale's cloud |
-| Firestore | Serverless, pairs easily with Flutter | NoSQL. Poor fit for time-range queries and aggregation. |
+| Firestore | Serverless, with ready-made SDKs for Android and web | NoSQL. Poor fit for time-range queries and aggregation. |
 | PostgreSQL for app data + BigQuery for sensor data | Each store fits its data | Two databases to run |
 
 **Decision:** _TBD_
@@ -73,7 +73,7 @@ _Owner: TBD · Decide by: TBD_
 
 | Option | Good | Bad |
 |---|---|---|
-| Firebase Auth | Easy with Flutter. Free tier. | Google-specific |
+| Firebase Auth | Easy to add to Android and web apps. Free tier. | Google-specific |
 | Auth0 | Full-featured, works with any frontend | Another vendor to set up |
 | Our own JWT login | Full control | Security risk if we build it ourselves |
 
@@ -99,4 +99,4 @@ Ask the TA whether Cloud Run counts for the Deployment grade before deciding.
 _Decided · Owner: Sam Selvaraj · Date: 2026-10-12_
 
 **Decision:** GitHub Actions runs a secret scan, a data file guard and Markdown lint on every PR and every push to `dev` or `main`. Language checks get added once the stack is chosen.
-**Why:** The repos are public and the project handles licensed health data, so a leaked key or committed data is the most costly mistake we could make. These checks don't depend on the undecided stack. GitHub Actions is built into GitHub and covered in the course.
+**Why:** Everyone with access to a repo sees everything in it, and the project handles licensed health data, so a leaked key or committed data is the most costly mistake we could make. These checks don't depend on the undecided stack. GitHub Actions is built into GitHub and covered in the course.
