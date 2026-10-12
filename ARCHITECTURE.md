@@ -1,0 +1,102 @@
+# Backend Architecture
+
+How the Backend is built: the options we considered for each choice and why we picked the one we did. When a decision is made, fill in **Decision**, **Why**, the owner and the date. To change a decision later, add a new dated entry under it instead of rewriting it.
+
+## Where it fits
+
+```text
+Watch ──movement data──▶ AndroidApp ──upload──▶ Backend ──API──▶ Careportal
+                                                   ▲
+                                         model from MLModel
+```
+
+The Backend receives data from the app, runs the model, stores results, and serves the app and the portal. The decisions about the deploy target and where the model runs affect every repo, so they are recorded here.
+
+---
+
+## 1. Language and framework
+
+_Owner: TBD · Decide by: TBD_
+
+| Option | Good | Bad |
+|---|---|---|
+| FastAPI (Python) | Same language as the ML code. Generates the API spec automatically. Async. | Fewer built-in features (admin, auth) than Django |
+| Django + Django REST Framework | Admin panel, ORM and auth built in | Heavier. API spec needs an add-on. |
+| Node.js (NestJS or Express) | Large ecosystem. Same language as a JS portal. | Different language from the ML code, so calling the model is harder |
+
+**Decision:** _TBD_
+**Why:** —
+
+## 2. Database
+
+_Owner: TBD · Decide by: TBD_
+
+| Option | Good | Bad |
+|---|---|---|
+| PostgreSQL | Reliable, relational, managed on GCP (Cloud SQL) | Large time-series tables need careful indexing |
+| PostgreSQL + TimescaleDB | Same SQL, plus fast time-series queries | Not offered on Cloud SQL, so we'd self-host or use Timescale's cloud |
+| Firestore | Serverless, pairs easily with Flutter | NoSQL. Poor fit for time-range queries and aggregation. |
+| PostgreSQL for app data + BigQuery for sensor data | Each store fits its data | Two databases to run |
+
+**Decision:** _TBD_
+**Why:** —
+
+## 3. How watch data comes in
+
+_Owner: TBD · Decide by: TBD_
+
+| Option | Good | Bad |
+|---|---|---|
+| App uploads straight to the API | Simplest | The API has to absorb bursts of uploads |
+| Upload → queue (Pub/Sub) → worker | Absorbs bursts. Retries failed work. | More moving parts |
+| Upload raw files to Cloud Storage, process later | Cheap for large batches | Results arrive later |
+
+**Decision:** _TBD_
+**Why:** —
+
+## 4. Model serving
+
+_Owner: TBD · Decide by: TBD_
+
+| Option | Good | Bad |
+|---|---|---|
+| Model runs inside the API | One service to deploy | Model and API can't be updated or rolled back separately |
+| Separate model service | Model deploys and rolls back on its own. Easier to show in the MLOps grading. | One more service |
+| Vertex AI endpoint | Managed, with built-in monitoring | Cost. Tied to GCP. |
+
+**Decision:** _TBD_
+**Why:** —
+
+## 5. Authentication
+
+_Owner: TBD · Decide by: TBD_
+
+| Option | Good | Bad |
+|---|---|---|
+| Firebase Auth | Easy with Flutter. Free tier. | Google-specific |
+| Auth0 | Full-featured, works with any frontend | Another vendor to set up |
+| Our own JWT login | Full control | Security risk if we build it ourselves |
+
+**Decision:** _TBD_
+**Why:** —
+
+## 6. Deploy target on GCP (all repos)
+
+_Owner: TBD · Decide by: TBD_
+
+| Option | Good | Bad |
+|---|---|---|
+| Cloud Run | Simple. Scales to zero. Cheap. | Not Kubernetes, which the syllabus lists |
+| GKE Autopilot | Kubernetes, matching the syllabus | More setup and upkeep |
+
+Ask the TA whether Cloud Run counts for the Deployment grade before deciding.
+
+**Decision:** _TBD_
+**Why:** —
+
+## 7. CI checks
+
+_Decided · Owner: Sam Selvaraj · Date: 2026-10-12_
+
+**Decision:** GitHub Actions runs a secret scan, a data file guard and Markdown lint on every PR and every push to `dev` or `main`. Language checks get added once the stack is chosen.
+**Why:** The repos are public and the project handles licensed health data, so a leaked key or committed data is the most costly mistake we could make. These checks don't depend on the undecided stack. GitHub Actions is built into GitHub and covered in the course.
