@@ -1,0 +1,154 @@
+from datetime import UTC, datetime, timedelta
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session, contains_eager
+
+from app.auth import current_staff
+from app.db import get_db
+from app.enrollment import create_patient_with_code
+from app.models import Enrollment, Patient, as_utc
+from app.schemas import (
+    CreatePatientRequest,
+    CreatePatientResponse,
+    EnrollmentStatus,
+    PatientDetail,
+    PatientList,
+    PatientSummary,
+)
+
+router = APIRouter(prefix="/v1/staff", tags=["Care portal"])
+
+STAFF_ERRORS = {
+    401: {"description": "Not signed in to Firebase"},
+    403: {"description": "Not a hospital account, or not a nurse or doctor"},
+}
+
+
+def code_has_expired(enrollment: Enrollment) -> bool:
+    """True when the patient never used their code and it has run out."""
+    if enrollment.status != "pending":
+        return False
+    expires = as_utc(enrollment.code_expires_at)
+    return expires is None or expires < datetime.now(UTC)
+
+
+@router.post(
+    "/patients",
+    status_code=status.HTTP_201_CREATED,
+    response_model=CreatePatientResponse,
+    responses=STAFF_ERRORS,
+)
+def create_patient(
+    body: CreatePatientRequest,
+    staff: dict = Depends(current_staff),
+    db: Session = Depends(get_db),
+):
+    """At discharge: create the patient and a one-time code for the discharge
+    sheet. The code is shown only in this response, so print it right away."""
+    patient, code = create_patient_with_code(
+        db,
+        full_name=body.full_name,
+        phone=body.phone,
+        conditions=body.conditions,
+        monitoring_days=body.monitoring_days,
+        created_by=staff["uid"],
+    )
+    return CreatePatientResponse(
+        patient_id=patient.id,
+        one_time_code=code,
+        code_expires_at=patient.enrollment.code_expires_at,
+        conditions=patient.conditions,
+        monitoring_days=patient.enrollment.monitoring_days,
+    )
+
+
+@router.get("/patients", response_model=PatientList, responses=STAFF_ERRORS)
+def list_patients(
+    status_filter: EnrollmentStatus | None = Query(
+        default=None, alias="status", description="Only show pending, active, or ended patients"
+    ),
+    search: str | None = Query(default=None, max_length=100, description="Part of the patient's name"),
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    staff: dict = Depends(current_staff),
+    db: Session = Depends(get_db),
+):
+    """The dashboard's patient list, newest first. Once risk scores exist,
+    this will sort by risk instead."""
+    filters = []
+    if status_filter:
+        filters.append(Enrollment.status == status_filter)
+    if search and search.strip():
+        filters.append(Patient.full_name.ilike(f"%{search.strip()}%"))
+
+    # How many patients match, for page numbers in the dashboard
+    total = db.scalar(
+        select(func.count(Patient.id)).join(Patient.enrollment).where(*filters)
+    )
+
+    # One page of matching patients, each with their enrollment
+    patients = db.scalars(
+        select(Patient)
+        .join(Patient.enrollment)
+        .options(contains_eager(Patient.enrollment))
+        .where(*filters)
+        .order_by(Patient.created_at.desc())
+        .limit(limit)
+        .offset(offset)
+    ).all()
+
+    return PatientList(
+        total=total,
+        patients=[
+            PatientSummary(
+                id=patient.id,
+                full_name=patient.full_name,
+                conditions=patient.conditions,
+                status=patient.enrollment.status,
+                code_expired=code_has_expired(patient.enrollment),
+                created_at=patient.created_at,
+                enrolled_at=patient.enrollment.enrolled_at,
+            )
+            for patient in patients
+        ],
+    )
+
+
+@router.get(
+    "/patients/{patient_id}",
+    response_model=PatientDetail,
+    responses={**STAFF_ERRORS, 404: {"description": "No patient with this ID"}},
+)
+def get_patient(
+    patient_id: UUID,
+    staff: dict = Depends(current_staff),
+    db: Session = Depends(get_db),
+):
+    """One patient's page in the dashboard."""
+    patient = db.get(Patient, patient_id)
+    if patient is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "No patient with this ID.")
+
+    enrollment = patient.enrollment
+    enrolled_at = as_utc(enrollment.enrolled_at)
+    monitoring_ends_at = (
+        enrolled_at + timedelta(days=enrollment.monitoring_days) if enrolled_at else None
+    )
+
+    return PatientDetail(
+        id=patient.id,
+        full_name=patient.full_name,
+        phone=patient.phone,
+        conditions=patient.conditions,
+        created_at=patient.created_at,
+        created_by=patient.created_by,
+        status=enrollment.status,
+        code_expired=code_has_expired(enrollment),
+        code_expires_at=enrollment.code_expires_at,
+        enrolled_at=enrollment.enrolled_at,
+        monitoring_days=enrollment.monitoring_days,
+        monitoring_ends_at=monitoring_ends_at,
+        push_notifications_on=enrollment.push_token is not None,
+    )

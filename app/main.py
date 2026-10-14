@@ -1,9 +1,10 @@
 from fastapi import FastAPI
 
-from app.routers import patient_app
+from app.routers import patient_app, staff_portal
 
-app = FastAPI(title="MedNova API", version="0.1.0")
+app = FastAPI(title="MedNova API", version="0.2.0")
 app.include_router(patient_app.router)
+app.include_router(staff_portal.router)
 
 
 @app.get("/healthz", tags=["System"])

@@ -1,0 +1,19 @@
+{
+  "id": "type_2_diabetes",
+  "version": 1,
+  "name": "Type 2 diabetes",
+  "metrics": ["glucose_mg_dl", "steps", "sleep_minutes", "resting_heart_rate"],
+  "questionnaire": {
+    "ask": "daily 20:00",
+    "questions": [
+      { "id": "thirsty", "type": "yes_no", "text": "Have you felt unusually thirsty today?" },
+      { "id": "dizzy", "type": "yes_no", "text": "Have you felt shaky or dizzy today?" },
+      { "id": "meds_taken", "type": "yes_no", "text": "Did you take your diabetes medicine today?" }
+    ]
+  },
+  "safety_rules": [
+    { "id": "GLUCOSE_VERY_HIGH", "when": "glucose_mg_dl > 300", "show": "call_care_team" },
+    { "id": "GLUCOSE_LOW", "when": "glucose_mg_dl < 70", "show": "call_care_team" }
+  ],
+  "model": "diabetes-spike"
+}

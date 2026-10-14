@@ -32,4 +32,4 @@ def verify_firebase_token(id_token: str) -> dict:
     try:
         return auth.verify_id_token(id_token)
     except (ValueError, auth.InvalidIdTokenError):
-        raise NOT_SIGNED_IN
+        raise NOT_SIGNED_IN from None

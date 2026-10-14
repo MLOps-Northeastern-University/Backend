@@ -1,5 +1,5 @@
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from sqlalchemy import JSON, DateTime, ForeignKey, String
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -8,7 +8,14 @@ from app.db import Base
 
 
 def utc_now():
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
+
+
+def as_utc(moment: datetime | None) -> datetime | None:
+    """Make sure a time from the database carries the UTC time zone."""
+    if moment is not None and moment.tzinfo is None:
+        return moment.replace(tzinfo=UTC)
+    return moment
 
 
 class Patient(Base):
@@ -21,6 +28,9 @@ class Patient(Base):
     phone: Mapped[str] = mapped_column(String(30))
     conditions: Mapped[list[str]] = mapped_column(JSON)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+    # Firebase ID of the staff member who created this patient (empty for test scripts)
+    created_by: Mapped[str | None] = mapped_column(String(128))
 
     enrollment: Mapped["Enrollment"] = relationship(back_populates="patient")
 

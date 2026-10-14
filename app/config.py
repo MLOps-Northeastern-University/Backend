@@ -21,8 +21,16 @@ class Settings(BaseSettings):
     # How long the one-time code on the discharge sheet stays valid.
     code_valid_hours: int = 72
 
-    # Require email/password accounts to verify their email before linking.
+    # Require email/password patient accounts to verify their email before linking.
     require_verified_email: bool = False
+
+    # Staff must sign in with one of these methods ("password" = email and password).
+    # A hospital single sign-on would add its own name here, like "microsoft.com".
+    staff_sign_in_providers: list[str] = ["password"]
+
+    # Staff email addresses must end with one of these hospital domains.
+    # In .env, write it as a list: STAFF_EMAIL_DOMAINS=["mednova-hospital.org"]
+    staff_email_domains: list[str] = ["mednova-hospital.org"]
 
     model_config = SettingsConfigDict(env_file=".env")
 

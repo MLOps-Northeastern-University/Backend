@@ -1,0 +1,23 @@
+[tool.ruff]
+line-length = 110
+target-version = "py312"
+
+[tool.ruff.lint]
+# E/F: errors and unused code, I: import order, UP: modern Python, B: likely bugs
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.ruff.lint.flake8-bugbear]
+# Depends() and Query() in arguments are how FastAPI is meant to be used
+extend-immutable-calls = [
+    "fastapi.Depends",
+    "fastapi.Query",
+    "fastapi.params.Depends",
+    "fastapi.params.Query",
+]
+
+[tool.ruff.lint.per-file-ignores]
+# conftest must set the test database before importing the app
+"tests/conftest.py" = ["E402"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

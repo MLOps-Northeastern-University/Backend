@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy.orm import Session
 
@@ -13,17 +13,23 @@ def create_patient_with_code(
     phone: str,
     conditions: list[str],
     monitoring_days: int = 30,
+    created_by: str | None = None,
 ) -> tuple[Patient, str]:
     """What the nurse does at discharge: create the patient and a one-time code.
 
-    Used by scripts/create_test_patient.py now, and by the care portal's
-    POST /v1/staff/patients endpoint later.
+    Used by POST /v1/staff/patients and by scripts/create_test_patient.py.
+    The real code is returned only here; the database keeps a scrambled copy.
     """
     code = new_enrollment_code()
-    patient = Patient(full_name=full_name, phone=phone, conditions=conditions)
+    patient = Patient(
+        full_name=full_name,
+        phone=phone,
+        conditions=conditions,
+        created_by=created_by,
+    )
     patient.enrollment = Enrollment(
         code_hash=hash_secret(normalize_code(code)),
-        code_expires_at=datetime.now(timezone.utc) + timedelta(hours=settings.code_valid_hours),
+        code_expires_at=datetime.now(UTC) + timedelta(hours=settings.code_valid_hours),
         monitoring_days=monitoring_days,
     )
     db.add(patient)
