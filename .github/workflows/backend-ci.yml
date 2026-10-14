@@ -1,0 +1,87 @@
+name: Backend CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  changes:
+    name: Log what changed
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Write the change summary
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          HEAD: ${{ github.sha }}
+        run: |
+          if [ "$EVENT" = "pull_request" ]; then BASE="$PR_BASE"; else BASE="$PUSH_BEFORE"; fi
+          if [ -z "$BASE" ] || ! git cat-file -e "$BASE" 2>/dev/null; then
+            BASE=$(git rev-list --max-parents=0 HEAD | tail -1)
+          fi
+          {
+            echo "## What changed"
+            echo ""
+            echo "**Commits**"
+            echo '```'
+            git log --format='%h  %s  (%an)' "$BASE..$HEAD"
+            echo '```'
+            echo "**Files**"
+            echo '```'
+            git diff --stat "$BASE" "$HEAD"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  test:
+    name: Lint and test
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: mednova
+          POSTGRES_PASSWORD: mednova_dev
+          POSTGRES_DB: mednova_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U mednova"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgresql+psycopg://mednova:mednova_dev@localhost:5432/mednova_test
+      SECRET_KEY: ci-only-secret-key
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+
+      - name: Install packages
+        run: pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Check code style (ruff)
+        run: ruff check .
+
+      - name: Run tests (pytest)
+        run: pytest -v
+
+  docker:
+    name: Build the container
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build the Docker image
+        run: docker build -t mednova-api:${{ github.sha }} .

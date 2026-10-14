@@ -1,0 +1,89 @@
+import re
+import uuid
+
+NEW_PATIENT = {
+    "full_name": "Ayush Kumar",
+    "phone": "+1 555 0100",
+    "conditions": ["heart_failure"],
+    "monitoring_days": 30,
+}
+
+
+def test_nurse_creates_patient_and_gets_code(client, sign_in, nurse_user):
+    sign_in(nurse_user)
+
+    response = client.post("/v1/staff/patients", json=NEW_PATIENT)
+
+    assert response.status_code == 201
+    assert re.fullmatch(r"[A-Z2-9]{4}-[A-Z2-9]{4}", response.json()["one_time_code"])
+
+
+def test_unknown_condition_rejected(client, sign_in, nurse_user):
+    sign_in(nurse_user)
+
+    response = client.post("/v1/staff/patients", json={**NEW_PATIENT, "conditions": ["flu"]})
+
+    assert response.status_code == 422
+
+
+def test_patient_list_search_and_filter(client, sign_in, nurse_user):
+    sign_in(nurse_user)
+    client.post("/v1/staff/patients", json=NEW_PATIENT)
+    client.post("/v1/staff/patients", json={**NEW_PATIENT, "full_name": "Priya Nair"})
+
+    everyone = client.get("/v1/staff/patients").json()
+    found = client.get("/v1/staff/patients", params={"search": "priya"}).json()
+    active = client.get("/v1/staff/patients", params={"status": "active"}).json()
+
+    assert everyone["total"] == 2
+    assert [patient["full_name"] for patient in found["patients"]] == ["Priya Nair"]
+    assert active["total"] == 0
+
+
+def test_patient_detail(client, sign_in, nurse_user):
+    sign_in(nurse_user)
+    patient_id = client.post("/v1/staff/patients", json=NEW_PATIENT).json()["patient_id"]
+
+    response = client.get(f"/v1/staff/patients/{patient_id}")
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "pending"
+    assert response.json()["created_by"] == nurse_user["uid"]
+
+
+def test_unknown_patient_is_404(client, sign_in, nurse_user):
+    sign_in(nurse_user)
+
+    response = client.get(f"/v1/staff/patients/{uuid.uuid4()}")
+
+    assert response.status_code == 404
+
+
+def test_gmail_account_cannot_use_portal(client, sign_in, nurse_user):
+    gmail_nurse = {
+        **nurse_user,
+        "email": "nurse@gmail.com",
+        "firebase": {"sign_in_provider": "google.com"},
+    }
+    sign_in(gmail_nurse)
+
+    response = client.get("/v1/staff/patients")
+
+    assert response.status_code == 403
+
+
+def test_hospital_account_without_role_forbidden(client, sign_in, nurse_user):
+    no_role = {key: value for key, value in nurse_user.items() if key != "role"}
+    sign_in(no_role)
+
+    response = client.get("/v1/staff/patients")
+
+    assert response.status_code == 403
+
+
+def test_patient_cannot_use_portal(client, sign_in, patient_user):
+    sign_in(patient_user)
+
+    response = client.get("/v1/staff/patients")
+
+    assert response.status_code == 403

@@ -5,7 +5,10 @@
 *.pem
 *.key
 credentials*.json
-service-account*.json
+
+.venv/
+__pycache__/
+firebase-service-account.json
 
 # Data and models: never commit these (see "Data rules" in the README).
 # Pointer files from a data versioning tool (*.dvc) are still allowed.
@@ -41,3 +44,6 @@ service-account*.json
 Thumbs.db
 .vscode/
 .idea/
+
+.pytest_cache/
+.ruff_cache/

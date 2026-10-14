@@ -1,84 +1,64 @@
-# Backend
+# MedNova Backend
 
-The server side of our Parkinson's monitoring system. It receives smartwatch data from the patient app, runs the ML model on it, stores the results, and serves them to Careportal.
+The MedNova API. It is one FastAPI service used by both the patient app and
+the nurse dashboard, with a PostgreSQL database and Firebase sign-in.
 
-> **Status:** setting up. The tech stack isn't decided yet. Sections marked _TBD_ get filled in once it is.
+## Endpoints
 
-## What this repo does
+| Endpoint                      | Used by   | What it does                   |
+| ----------------------------- | --------- | ------------------------------ |
+| `GET /healthz`                | Cloud Run | Checks the API is running      |
+| `POST /v1/enroll`             | App       | Links an account with the code |
+| `POST /v1/me/push-token`      | App       | Saves the phone's push token   |
+| `GET /v1/me/care-plan`        | App       | The patient's condition packs  |
+| `POST /v1/staff/patients`     | Dashboard | Creates a patient and a code   |
+| `GET /v1/staff/patients`      | Dashboard | Lists patients                 |
+| `GET /v1/staff/patients/{id}` | Dashboard | Shows one patient              |
 
-- Accepts uploads of watch sensor data, medication logs and check-ins from the patient app
-- Runs the symptom model (from [MLModel](https://github.com/MLOps-Northeastern-University/MLModel)) on incoming data
-- Stores raw summaries and model outputs per patient
-- Serves the API that the patient app and Careportal use
+Patients sign in with Google or email, then enter the one-time code from
+their discharge sheet. Staff sign in with a hospital email and need a
+`nurse` or `doctor` role.
 
-## Related repos
+## Run locally
 
-| Repo | Role |
-|---|---|
-| [AndroidApp](https://github.com/MLOps-Northeastern-University/AndroidApp) | Patient app (native Android, Java), sends data here |
-| [Careportal](https://github.com/MLOps-Northeastern-University/Careportal) | Clinician web portal, reads from here |
-| [MLModel](https://github.com/MLOps-Northeastern-University/MLModel) | Data and model pipelines; produces the model this service runs |
-| **Backend** | This repo |
+You need Python 3.12 or newer, Docker Desktop, and access to the team's
+Firebase project.
 
-## Architecture
+```powershell
+py -m venv .venv
+.venv\Scripts\Activate.ps1
+pip install -r requirements.txt -r requirements-dev.txt
+Copy-Item .env.example .env
+```
 
-The options we considered for each technical choice and why we picked the one we did: [ARCHITECTURE.md](ARCHITECTURE.md).
+Fill in `.env`, and put the Firebase key file in this folder as
+`firebase-service-account.json`. Then start the database and the API:
 
-## Getting started
+```powershell
+docker compose up -d db
+python -m scripts.create_tables
+uvicorn app.main:app --reload
+```
 
-_TBD once the stack is chosen._ The goal is a single command that runs the service and its database locally.
+Open <http://127.0.0.1:8000/docs> to see and try every endpoint.
 
-## Running tests
+## Tests
 
-_TBD._
+```powershell
+docker compose exec db createdb -U mednova mednova_test
+$db = "postgresql+psycopg://mednova:mednova_dev@localhost:5432"
+$env:TEST_DATABASE_URL = "$db/mednova_test"
+ruff check .
+pytest
+```
 
-## Configuration
+## CI/CD
 
-Copy `.env.example` to `.env` and fill in local values. Never commit real secrets. They live in GitHub and cloud secret stores.
+**CI is set up.** On every push, GitHub Actions lists what changed, runs
+ruff and the tests, and builds the Docker container. Results are on the
+**Actions** tab.
 
-## API
-
-_TBD._ The API spec will be generated from the code and is the contract the app and portal are built against. Change it only through a reviewed PR.
-
-## Data rules
-
-- Never commit patient data, dataset files (PADS, MJFF Levodopa, Parkinson@Home) or model weights.
-- Don't log health values or patient identifiers.
-
-## Checks
-
-Every PR and every push to `dev` or `main` runs [.github/workflows/checks.yml](.github/workflows/checks.yml). Once branch protection requires them, a PR can't merge until they pass.
-
-| Check | What it does |
-|---|---|
-| Secret scan | Fails if a key, token or password is committed (gitleaks) |
-| Data file guard | Fails on data or model files (`.csv`, `.h5`, `.pt` and similar) or any file over 5 MB. Small synthetic test data may go in `tests/fixtures/`. |
-| Markdown lint | Fails on broken Markdown. Rules are relaxed; see `.markdownlint-cli2.yaml`. |
-
-Dependabot opens PRs to keep the workflow's actions up to date. Language checks get added here once the stack is chosen.
-
-To run the Markdown check locally: `npx markdownlint-cli2 "**/*.md"`
-
-## Contributing
-
-`main` holds the stable version we demo and submit. `dev` is where work comes together. Nobody pushes directly to either.
-
-1. Branch from `dev` as `<your-name>/<issue>-short-name`, e.g. `sam/12-upload-endpoint`.
-2. Add a row to **Progress** below in the same PR.
-3. Open a PR into `dev`. CI must pass and one teammate must approve.
-4. Squash-merge into `dev` and delete the branch.
-
-**Releases:** when `dev` is stable (end of a sprint, or before a graded submission), open a PR from `dev` into `main`. Merge it with **Create a merge commit**, not squash. Squashing here makes the two branches' histories diverge and causes false conflicts on every later release.
-
-## Progress
-
-Newest first. One row per merged PR.
-
-| Date | Who | What changed | PR |
-|---|---|---|---|
-| 2026-10-12 | Sam Selvaraj | Updated docs: AndroidApp is native Android (Java), and the wording no longer assumes the repos are public | — |
-| 2026-10-12 | Sam Selvaraj | Updated CI actions: actions/checkout v7, actions/setup-node v7 | — |
-| 2026-10-12 | Sam Selvaraj | Added a tests line to the PR template | — |
-| 2026-10-12 | Sam Selvaraj | Added `dev` branch flow: PRs go to `dev`, release PRs move `dev` into `main` | — |
-| 2026-10-12 | Sam Selvaraj | Added CI checks (secret scan, data file guard, Markdown lint), .gitignore, PR template and Dependabot | — |
-| 2026-10-12 | Sam Selvaraj | Added README and ARCHITECTURE.md | — |
+**CD is planned.** Once the Google Cloud project is ready, a new step will
+deploy the API to Cloud Run automatically after each merge to `main`. It
+needs Cloud SQL, Secret Manager, Artifact Registry, and a secure link
+between GitHub and Google Cloud.
