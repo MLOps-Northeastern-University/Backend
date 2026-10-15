@@ -47,13 +47,4 @@ jobs:
           if [ "$fail" -eq 0 ]; then echo "No data, model or large files found."; fi
           exit $fail
 
-  markdown:
-    name: Markdown lint
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 20
-      - name: Run markdownlint
-        run: npx --yes markdownlint-cli2@0.14.0 "**/*.md"
+

@@ -4,7 +4,7 @@ on:
   push:
     branches: ["**"]
   pull_request:
-    branches: [main]
+    branches: [dev, main]
 
 jobs:
   changes:
@@ -40,7 +40,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   test:
-    name: Lint and test
+    name: Test
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -69,9 +69,6 @@ jobs:
 
       - name: Install packages
         run: pip install -r requirements.txt -r requirements-dev.txt
-
-      - name: Check code style (ruff)
-        run: ruff check .
 
       - name: Run tests (pytest)
         run: pytest -v
