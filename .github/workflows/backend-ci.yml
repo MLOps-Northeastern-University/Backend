@@ -2,9 +2,8 @@ name: Backend CI
 
 on:
   push:
-    branches: ["**"]
-  pull_request:
     branches: [dev, main]
+  pull_request:
 
 jobs:
   changes:
