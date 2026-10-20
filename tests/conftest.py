@@ -8,7 +8,11 @@ import os
 
 import pytest
 
-test_database_url = os.environ.get("TEST_DATABASE_URL")
+test_database_url = os.environ.get(
+    "TEST_DATABASE_URL",
+    "postgresql+psycopg://mednova:mednova_dev@localhost:5432/mednova_test",
+)
+
 if not test_database_url:
     pytest.exit(
         "Set TEST_DATABASE_URL to an empty test database first (see README).",

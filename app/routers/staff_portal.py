@@ -8,14 +8,17 @@ from sqlalchemy.orm import Session, contains_eager
 from app.auth import current_staff
 from app.db import get_db
 from app.enrollment import create_patient_with_code
-from app.models import Enrollment, Patient, as_utc
+from app.medicines import current_medicines
+from app.models import Enrollment, Patient, Prescription, as_utc, utc_now
 from app.schemas import (
     CreatePatientRequest,
     CreatePatientResponse,
     EnrollmentStatus,
+    MedicineOut,
     PatientDetail,
     PatientList,
     PatientSummary,
+    PrescriptionUpdate,
 )
 
 router = APIRouter(prefix="/v1/staff", tags=["Care portal"])
@@ -51,6 +54,8 @@ def create_patient(
         db,
         full_name=body.full_name,
         phone=body.phone,
+        age=body.age,
+        sex=body.sex,
         conditions=body.conditions,
         monitoring_days=body.monitoring_days,
         created_by=staff["uid"],
@@ -141,6 +146,8 @@ def get_patient(
         id=patient.id,
         full_name=patient.full_name,
         phone=patient.phone,
+        age=patient.age,
+        sex=patient.sex,
         conditions=patient.conditions,
         created_at=patient.created_at,
         created_by=patient.created_by,
@@ -151,4 +158,49 @@ def get_patient(
         monitoring_days=enrollment.monitoring_days,
         monitoring_ends_at=monitoring_ends_at,
         push_notifications_on=enrollment.push_token is not None,
+        prescription=current_medicines(db, patient.id),
     )
+
+
+@router.put(
+    "/patients/{patient_id}/prescription",
+    response_model=list[MedicineOut],
+    responses={**STAFF_ERRORS, 404: {"description": "No patient with this ID"}},
+)
+def set_prescription(
+    patient_id: UUID,
+    body: PrescriptionUpdate,
+    staff: dict = Depends(current_staff),
+    db: Session = Depends(get_db),
+):
+    """Replace the patient's medicines with this list. The old ones are kept
+    as history, marked as ended. Returns the new list with each medicine's id."""
+    if db.get(Patient, patient_id) is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "No patient with this ID.")
+
+    now = utc_now()
+
+    # End everything the patient is taking now
+    current = db.scalars(
+        select(Prescription).where(
+            Prescription.patient_id == patient_id, Prescription.ended_at.is_(None)
+        )
+    )
+    for old in current:
+        old.ended_at = now
+
+    # Start the new list
+    db.add_all(
+        Prescription(
+            patient_id=patient_id,
+            name=medicine.name,
+            dose=medicine.dose,
+            times=medicine.times,
+            prescribed_by=staff["uid"],
+            started_at=now,
+        )
+        for medicine in body.medicines
+    )
+    db.commit()
+
+    return current_medicines(db, patient_id)

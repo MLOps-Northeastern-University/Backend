@@ -1,11 +1,41 @@
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 # The diseases MedNova supports. Each one has a file in the packs folder.
-Condition = Literal["heart_failure", "type_2_diabetes", "hypertension"]
+Condition = Literal["heart_failure", "type_2_diabetes", "hypertension", "parkinsons"]
+
+Sex = Literal["female", "male", "other"]
+
+# A time of day, 24-hour clock: "08:00", "20:30"
+TimeOfDay = Annotated[str, Field(pattern=r"^([01][0-9]|2[0-3]):[0-5][0-9]$")]
+
+
+# ---------- Medicines (used by both sides) ----------
+
+class Medicine(BaseModel):
+    """One medicine on a prescription, as the care team enters it."""
+
+    name: str = Field(min_length=1, max_length=200, examples=["Levodopa/Carbidopa"])
+    dose: str = Field(min_length=1, max_length=100, examples=["100/25 mg"])
+    times: list[TimeOfDay] = Field(
+        min_length=1, max_length=12, examples=[["08:00", "12:00", "16:00", "20:00"]]
+    )
+
+    @field_validator("times")
+    @classmethod
+    def sort_times(cls, times: list[str]) -> list[str]:
+        """Earliest first, without repeats."""
+        return sorted(set(times))
+
+
+class MedicineOut(Medicine):
+    """A medicine as the API returns it. The id is what the phone sends back
+    when the patient takes a dose."""
+
+    id: UUID
 
 
 # ---------- Patient app ----------
@@ -32,21 +62,101 @@ class CarePlanResponse(BaseModel):
     packs: list[dict]
     # Filled in later, once the care portal can add them
     care_team: list[dict] = []
-    prescriptions: list[dict] = []
+    prescriptions: list[MedicineOut] = []
     appointments: list[dict] = []
     lab_results: list[dict] = []
+
+
+class Sample(BaseModel):
+    """One accelerometer reading: time in Unix seconds, and x, y, z in m/s²."""
+
+    t: float
+    x: float
+    y: float
+    z: float
+
+
+class RecordingUpload(BaseModel):
+    """One movement task from the watch. There is no patient_id: the API
+    takes the patient from the sign-in, so a phone can't upload for someone else."""
+
+    device: str = Field(min_length=1, max_length=30, examples=["watch"])
+    wrist: Literal["left", "right"]
+    side: Literal["most_affected", "least_affected"]
+    task: str = Field(pattern=r"^[a-z0-9_]{1,60}$", examples=["finger_to_nose_left"])
+    # Unix seconds, like 1760900000. Pydantic turns them into dates.
+    task_start: datetime = Field(examples=[1760900000])
+    task_end: datetime = Field(examples=[1760900015])
+    sampling_rate_hz: int = Field(ge=1, le=1000, examples=[50])
+    # At most 20 minutes at 50 Hz
+    samples: list[Sample] = Field(
+        min_length=1,
+        max_length=60_000,
+        examples=[[
+            {"t": 1760900000.00, "x": 0.12, "y": -9.71, "z": 1.03},
+            {"t": 1760900000.02, "x": 0.15, "y": -9.68, "z": 1.10},
+        ]],
+    )
+
+    @model_validator(mode="after")
+    def end_after_start(self):
+        if self.task_end <= self.task_start:
+            raise ValueError("task_end must be after task_start")
+        return self
+
+
+class RecordingSaved(BaseModel):
+    id: UUID
+    sample_count: int
+
+
+class ResponseUpload(BaseModel):
+    """Answers to one condition's daily questions. Question ids and answer
+    types come from the condition pack, and the API checks them against it."""
+
+    condition: Condition = Field(examples=["parkinsons"])
+    answered_at: datetime = Field(examples=[1760900000])
+    answers: dict[str, int | bool] = Field(
+        min_length=1,
+        examples=[{"off_episodes": 1, "tremor": 2, "freezing": False, "fall": False, "meds_on_time": True}],
+    )
+
+
+class ResponseSaved(BaseModel):
+    id: UUID
+    condition: str
+    pack_version: int
+
+
+class Dose(BaseModel):
+    """The patient took one dose. Which medicine, by its id from the care plan."""
+
+    medicine_id: UUID
+    taken_at: datetime = Field(examples=[1760900000])
+
+
+class DoseUpload(BaseModel):
+    """The app sends the doses taken since its last sync, in one batch."""
+
+    doses: list[Dose] = Field(min_length=1, max_length=200)
+
+
+class DosesSaved(BaseModel):
+    saved: int
 
 
 # ---------- Care portal ----------
 
 class CreatePatientRequest(BaseModel):
-    full_name: str = Field(min_length=1, max_length=200, examples=["Ayush Kumar"])
+    full_name: str = Field(min_length=1, max_length=200, examples=["Bahadur Washington"])
     phone: str = Field(
         min_length=7,
         max_length=30,
         pattern=r"^[0-9+\-() ]+$",
         examples=["+1 555 0100"],
     )
+    age: int = Field(ge=0, le=120, examples=[67])
+    sex: Sex
     conditions: list[Condition] = Field(min_length=1, max_length=3, examples=[["heart_failure"]])
     monitoring_days: int = Field(default=30, ge=1, le=90)
 
@@ -90,6 +200,8 @@ class PatientDetail(BaseModel):
     id: UUID
     full_name: str
     phone: str
+    age: int
+    sex: Sex
     conditions: list[str]
     created_at: datetime
     created_by: str | None
@@ -101,3 +213,11 @@ class PatientDetail(BaseModel):
     monitoring_days: int
     monitoring_ends_at: datetime | None
     push_notifications_on: bool
+    prescription: list[MedicineOut]
+
+
+class PrescriptionUpdate(BaseModel):
+    """The patient's full list of medicines from now on. It replaces the
+    current list; an empty list stops all medicines."""
+
+    medicines: list[Medicine] = Field(max_length=20)

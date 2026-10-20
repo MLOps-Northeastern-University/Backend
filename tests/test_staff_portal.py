@@ -4,6 +4,8 @@ import uuid
 NEW_PATIENT = {
     "full_name": "Ayush Kumar",
     "phone": "+1 555 0100",
+    "age": 67,
+    "sex": "male",
     "conditions": ["heart_failure"],
     "monitoring_days": 30,
 }
@@ -49,6 +51,16 @@ def test_patient_detail(client, sign_in, nurse_user):
     assert response.status_code == 200
     assert response.json()["status"] == "pending"
     assert response.json()["created_by"] == nurse_user["uid"]
+    assert response.json()["age"] == 67
+    assert response.json()["sex"] == "male"
+
+
+def test_unknown_sex_rejected(client, sign_in, nurse_user):
+    sign_in(nurse_user)
+
+    response = client.post("/v1/staff/patients", json={**NEW_PATIENT, "sex": "x"})
+
+    assert response.status_code == 422
 
 
 def test_unknown_patient_is_404(client, sign_in, nurse_user):
@@ -87,3 +99,54 @@ def test_patient_cannot_use_portal(client, sign_in, patient_user):
     response = client.get("/v1/staff/patients")
 
     assert response.status_code == 403
+
+
+PRESCRIPTION = {
+    "medicines": [
+        {"name": "Levodopa/Carbidopa", "dose": "100/25 mg", "times": ["20:00", "08:00", "14:00"]},
+        {"name": "Pramipexole", "dose": "0.25 mg", "times": ["08:00"]},
+    ]
+}
+
+
+def test_set_prescription_returns_medicines_with_ids(client, sign_in, nurse_user):
+    sign_in(nurse_user)
+    patient_id = client.post("/v1/staff/patients", json=NEW_PATIENT).json()["patient_id"]
+
+    response = client.put(f"/v1/staff/patients/{patient_id}/prescription", json=PRESCRIPTION)
+
+    assert response.status_code == 200
+    medicines = response.json()
+    assert [medicine["name"] for medicine in medicines] == ["Levodopa/Carbidopa", "Pramipexole"]
+    assert medicines[0]["times"] == ["08:00", "14:00", "20:00"]
+    assert all("id" in medicine for medicine in medicines)
+
+
+def test_new_prescription_replaces_the_old_one(client, sign_in, nurse_user):
+    sign_in(nurse_user)
+    patient_id = client.post("/v1/staff/patients", json=NEW_PATIENT).json()["patient_id"]
+    client.put(f"/v1/staff/patients/{patient_id}/prescription", json=PRESCRIPTION)
+
+    only_levodopa = {"medicines": [PRESCRIPTION["medicines"][0]]}
+    client.put(f"/v1/staff/patients/{patient_id}/prescription", json=only_levodopa)
+
+    detail = client.get(f"/v1/staff/patients/{patient_id}").json()
+    assert [medicine["name"] for medicine in detail["prescription"]] == ["Levodopa/Carbidopa"]
+
+
+def test_prescription_bad_time_rejected(client, sign_in, nurse_user):
+    sign_in(nurse_user)
+    patient_id = client.post("/v1/staff/patients", json=NEW_PATIENT).json()["patient_id"]
+    bad = {"medicines": [{"name": "Levodopa", "dose": "100 mg", "times": ["25:00"]}]}
+
+    response = client.put(f"/v1/staff/patients/{patient_id}/prescription", json=bad)
+
+    assert response.status_code == 422
+
+
+def test_prescription_for_unknown_patient_is_404(client, sign_in, nurse_user):
+    sign_in(nurse_user)
+
+    response = client.put(f"/v1/staff/patients/{uuid.uuid4()}/prescription", json=PRESCRIPTION)
+
+    assert response.status_code == 404

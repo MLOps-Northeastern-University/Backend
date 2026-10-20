@@ -7,9 +7,28 @@ from sqlalchemy.orm import Session
 from app.auth import STAFF_ROLES, current_enrollment, firebase_user
 from app.config import settings
 from app.db import get_db
-from app.models import Enrollment, utc_now
-from app.packs import load_pack
-from app.schemas import CarePlanResponse, EnrollRequest, EnrollResponse, PushTokenRequest
+from app.medicines import current_medicines
+from app.models import (
+    DoseEvent,
+    Enrollment,
+    Prescription,
+    QuestionnaireResponse,
+    Recording,
+    utc_now,
+)
+from app.packs import check_answers, load_pack
+from app.schemas import (
+    CarePlanResponse,
+    DosesSaved,
+    DoseUpload,
+    EnrollRequest,
+    EnrollResponse,
+    PushTokenRequest,
+    RecordingSaved,
+    RecordingUpload,
+    ResponseSaved,
+    ResponseUpload,
+)
 from app.security import hash_secret, normalize_code
 
 router = APIRouter(prefix="/v1", tags=["Patient app"])
@@ -98,11 +117,15 @@ def save_push_token(
 
 
 @router.get("/me/care-plan", response_model=CarePlanResponse, responses=PATIENT_ERRORS)
-def get_care_plan(enrollment: Enrollment = Depends(current_enrollment)):
-    """Everything the app needs to look after this patient: their diseases and
+def get_care_plan(
+    enrollment: Enrollment = Depends(current_enrollment),
+    db: Session = Depends(get_db),
+):
+    """Everything the app needs to look after this patient: their diseases,
     one condition pack per disease (what data to read, which questions to ask,
-    which safety rules to run). Care team, prescriptions, appointments, and
-    lab results are empty until the care portal can add them."""
+    which safety rules to run), and their current medicines with dose times.
+    Care team, appointments, and lab results are empty until the care portal
+    can add them."""
     patient = enrollment.patient
     return CarePlanResponse(
         patient_name=patient.full_name,
@@ -110,4 +133,116 @@ def get_care_plan(enrollment: Enrollment = Depends(current_enrollment)):
         monitoring_days=enrollment.monitoring_days,
         enrolled_at=enrollment.enrolled_at,
         packs=[load_pack(condition) for condition in patient.conditions],
+        prescriptions=current_medicines(db, patient.id),
     )
+
+
+@router.post(
+    "/me/recordings",
+    status_code=status.HTTP_201_CREATED,
+    response_model=RecordingSaved,
+    responses={
+        **PATIENT_ERRORS,
+        403: {"description": "Not linked to a patient, monitoring ended, or not a Parkinson's patient"},
+    },
+)
+def upload_recording(
+    body: RecordingUpload,
+    enrollment: Enrollment = Depends(current_enrollment),
+    db: Session = Depends(get_db),
+):
+    """Save one movement task recorded by the watch (accelerometer samples).
+    Only for patients monitored for Parkinson's."""
+    if "parkinsons" not in enrollment.patient.conditions:
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN, "Movement recordings are only for Parkinson's patients."
+        )
+
+    recording = Recording(
+        patient_id=enrollment.patient_id,
+        device=body.device,
+        wrist=body.wrist,
+        side=body.side,
+        task=body.task,
+        task_start=body.task_start,
+        task_end=body.task_end,
+        sampling_rate_hz=body.sampling_rate_hz,
+        samples=[sample.model_dump() for sample in body.samples],
+    )
+    db.add(recording)
+    db.commit()
+    return RecordingSaved(id=recording.id, sample_count=len(body.samples))
+
+
+@router.post(
+    "/me/responses",
+    status_code=status.HTTP_201_CREATED,
+    response_model=ResponseSaved,
+    responses={
+        **PATIENT_ERRORS,
+        422: {"description": "Not one of this patient's conditions, or answers don't fit the pack"},
+    },
+)
+def upload_responses(
+    body: ResponseUpload,
+    enrollment: Enrollment = Depends(current_enrollment),
+    db: Session = Depends(get_db),
+):
+    """Save the patient's answers to one condition's daily questions."""
+    if body.condition not in enrollment.patient.conditions:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT, "This patient isn't monitored for that condition."
+        )
+
+    pack = load_pack(body.condition)
+    problem = check_answers(pack, body.answers)
+    if problem:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, problem)
+
+    response = QuestionnaireResponse(
+        patient_id=enrollment.patient_id,
+        condition=body.condition,
+        pack_version=pack["version"],
+        answers=body.answers,
+        answered_at=body.answered_at,
+    )
+    db.add(response)
+    db.commit()
+    return ResponseSaved(id=response.id, condition=response.condition, pack_version=response.pack_version)
+
+
+@router.post(
+    "/me/doses",
+    status_code=status.HTTP_201_CREATED,
+    response_model=DosesSaved,
+    responses={**PATIENT_ERRORS, 422: {"description": "A medicine that isn't this patient's"}},
+)
+def upload_doses(
+    body: DoseUpload,
+    enrollment: Enrollment = Depends(current_enrollment),
+    db: Session = Depends(get_db),
+):
+    """Save when the patient took their medicines. The name and dose come from
+    the prescription, so the phone sends only which medicine and when."""
+    sent_ids = {dose.medicine_id for dose in body.doses}
+
+    # Which of these medicines were prescribed to this patient (now or earlier)
+    own_ids = set(
+        db.scalars(
+            select(Prescription.id).where(
+                Prescription.patient_id == enrollment.patient_id,
+                Prescription.id.in_(sent_ids),
+            )
+        )
+    )
+    if sent_ids - own_ids:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT, "One or more medicines aren't on this patient's prescription."
+        )
+
+    db.add_all(
+        DoseEvent(patient_id=enrollment.patient_id, medicine_id=dose.medicine_id, taken_at=dose.taken_at)
+        for dose in body.doses
+    )
+    db.commit()
+    return DosesSaved(saved=len(body.doses))

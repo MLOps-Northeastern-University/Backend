@@ -15,7 +15,7 @@ conditions = sys.argv[2:] or ["heart_failure"]
 
 with SessionLocal() as db:
     patient, code = create_patient_with_code(
-        db, full_name=name, phone="+1-555-0100", conditions=conditions
+        db, full_name=name, phone="+1-555-0100", age=67, sex="male", conditions=conditions
     )
     print(f"Created {name} ({patient.id}) with {', '.join(conditions)}")
     print(f"One-time code for the discharge sheet: {code}")

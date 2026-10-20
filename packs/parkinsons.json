@@ -1,0 +1,20 @@
+{
+  "id": "parkinsons",
+  "version": 1,
+  "name": "Parkinson's disease",
+  "metrics": ["steps", "sleep_minutes", "resting_heart_rate", "tremor_minutes", "dyskinesia_minutes"],
+  "questionnaire": {
+    "ask": "daily 20:00",
+    "questions": [
+      { "id": "off_episodes", "type": "scale_0_3", "text": "How often did your medicine wear off before the next dose today?" },
+      { "id": "tremor", "type": "scale_0_3", "text": "How bad was your shaking (tremor) today?" },
+      { "id": "freezing", "type": "yes_no", "text": "Did your feet feel stuck to the floor (freezing) today?" },
+      { "id": "fall", "type": "yes_no", "text": "Did you fall today?" },
+      { "id": "meds_on_time", "type": "yes_no", "text": "Did you take every Parkinson's medicine on time today?" }
+    ]
+  },
+  "safety_rules": [
+    { "id": "FALL_REPORTED", "when": "fall == yes", "show": "call_care_team" }
+  ],
+  "model": "parkinsons-risk"
+}

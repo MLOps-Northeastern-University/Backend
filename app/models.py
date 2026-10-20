@@ -26,6 +26,9 @@ class Patient(Base):
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
     full_name: Mapped[str] = mapped_column(String(200))
     phone: Mapped[str] = mapped_column(String(30))
+    # Age when enrolled, and sex. Both are model inputs, so they are required.
+    age: Mapped[int] = mapped_column()
+    sex: Mapped[str] = mapped_column(String(10))
     conditions: Mapped[list[str]] = mapped_column(JSON)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
@@ -63,3 +66,82 @@ class Enrollment(Base):
     monitoring_days: Mapped[int] = mapped_column(default=30)
 
     patient: Mapped[Patient] = relationship(back_populates="enrollment")
+
+
+class Recording(Base):
+    """One movement task recorded by the watch, e.g. finger to nose.
+
+    The raw accelerometer samples are kept in one JSON column: a 15-second
+    task at 50 Hz is 750 samples, small enough for one row.
+    """
+
+    __tablename__ = "recordings"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    patient_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("patients.id"), index=True)
+
+    device: Mapped[str] = mapped_column(String(30))
+    wrist: Mapped[str] = mapped_column(String(10))
+    side: Mapped[str] = mapped_column(String(20))
+    task: Mapped[str] = mapped_column(String(60))
+    task_start: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    task_end: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    sampling_rate_hz: Mapped[int] = mapped_column()
+
+    # [{"t": 1760900000.0, "x": 0.12, "y": -9.71, "z": 1.03}, ...]
+    samples: Mapped[list[dict]] = mapped_column(JSON)
+
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class QuestionnaireResponse(Base):
+    """One set of answers to a condition pack's daily questions."""
+
+    __tablename__ = "responses"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    patient_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("patients.id"), index=True)
+
+    # Which pack the questions came from, so answers stay readable if the pack changes
+    condition: Mapped[str] = mapped_column(String(40))
+    pack_version: Mapped[int] = mapped_column()
+
+    # {"tremor": 2, "fall": false, ...}, keyed by the question ids in the pack
+    answers: Mapped[dict] = mapped_column(JSON)
+
+    answered_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class Prescription(Base):
+    """One medicine on a patient's prescription. A new prescription ends the
+    current rows (ended_at) and adds new ones, so the history is kept."""
+
+    __tablename__ = "prescriptions"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    patient_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("patients.id"), index=True)
+
+    name: Mapped[str] = mapped_column(String(200))
+    dose: Mapped[str] = mapped_column(String(100))
+    # Times of day to take it, in the patient's local time: ["08:00", "20:00"]
+    times: Mapped[list[str]] = mapped_column(JSON)
+
+    # Firebase ID of the staff member who prescribed it
+    prescribed_by: Mapped[str] = mapped_column(String(128))
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class DoseEvent(Base):
+    """The patient took one dose of a medicine. Name and dose come from the
+    prescription row, so the patient only reports which medicine and when."""
+
+    __tablename__ = "dose_events"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    patient_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("patients.id"), index=True)
+    medicine_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("prescriptions.id"), index=True)
+
+    taken_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)

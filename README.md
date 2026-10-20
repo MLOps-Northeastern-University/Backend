@@ -77,9 +77,13 @@ Every request except `/healthz` sends `Authorization: Bearer <Firebase ID token>
 | `POST /v1/enroll` | Patient app | Links the signed-in account to a patient with the one-time code |
 | `POST /v1/me/push-token` | Patient app | Saves the phone's push notification token |
 | `GET /v1/me/care-plan` | Patient app | The patient's conditions and condition packs |
+| `POST /v1/me/recordings` | Patient app | Saves one watch movement task (accelerometer samples) |
+| `POST /v1/me/responses` | Patient app | Saves answers to a condition's daily questions |
+| `POST /v1/me/doses` | Patient app | Saves when the patient took each medicine |
 | `POST /v1/staff/patients` | Careportal | Creates a patient and their one-time code |
 | `GET /v1/staff/patients` | Careportal | Lists patients, with search and status filter |
-| `GET /v1/staff/patients/{id}` | Careportal | Shows one patient |
+| `GET /v1/staff/patients/{id}` | Careportal | Shows one patient, with their current medicines |
+| `PUT /v1/staff/patients/{id}/prescription` | Careportal | Replaces the patient's medicines (old ones kept as history) |
 
 ## Checks
 
@@ -105,6 +109,39 @@ To run the Markdown check locally: `npx markdownlint-cli2 "**/*.md"`
 
 **CD is planned:** once the Google Cloud project is ready, merges to `main` will deploy the API to Cloud Run automatically.
 
-## Contributing
+## Contributions
+
+`main` holds the stable version we demo and submit. `dev` is where work comes together. Nobody pushes directly to either.
+
+1. Each person works on their own long-lived branch, created from `dev` and named after them, e.g. `dhruv`. Before starting new work, merge the latest `dev` into it.
+2. Add a row to **Progress** below in the same PR.
+3. Open a PR into `dev`. CI must pass and one teammate must approve.
+4. Merge into `dev` with **Create a merge commit**, not squash, and keep the branch for your next piece of work.
+
+**Releases:** when `dev` is stable (end of a sprint, or before a graded submission), open a PR from `dev` into `main`. Merge it with **Create a merge commit**, not squash. Squashing here makes the two branches' histories diverge and causes false conflicts on every later release.
+
+## Progress
+
+Newest first. One row per merged PR.
+
+| Date | Who | What changed | PR |
+|---|---|---|---|
+| 2026-10-20 | Dhruv Puri | Added test scripts: `sign_up_test_user` (create a Firebase test account) and `enroll_test_patient` (nurse creates a patient and prescription, patient enrolls, through the API) | — |
+| 2026-10-20 | Dhruv Puri | Added medication: prescriptions set by staff (`PUT /v1/staff/patients/{id}/prescription`, old versions kept), medicines in the care plan and patient page, and dose times from the patient (`POST /v1/me/doses`) | — |
+| 2026-10-20 | Dhruv Puri | Added daily question answers (`POST /v1/me/responses`), checked against the patient's condition pack | — |
+| 2026-10-19 | Dhruv Puri | Added watch movement recordings for Parkinson's patients (`POST /v1/me/recordings`, accelerometer samples) | — |
+| 2026-10-19 | Dhruv Puri | Added the Parkinson's condition pack, and age and sex at enrollment | — |
+| 2026-10-19 | Dhruv Puri | Tests use the local test database by default, so `TEST_DATABASE_URL` is only needed in CI | — |
+| 2026-10-16 | Dhruv Puri | Restored the Contributing and Progress sections, and changed the branch flow to long-lived personal branches with merge commits | — |
+| 2026-10-14 | Tejaswini Sarikonda | Removed Dependabot, the PR template and the Markdown lint config | #5 |
+| 2026-10-14 | Tejaswini Sarikonda | Updated the README for the API: getting started, tests, configuration, endpoints and checks | #4 |
+| 2026-10-14 | Tejaswini Sarikonda | Added Backend CI (change summary, pytest against PostgreSQL, Docker build), Careportal staff endpoints, condition packs and tests | #4 |
+| 2026-10-13 | Tejaswini Sarikonda | Added the FastAPI app: Firebase sign-in, patient and enrollment tables, one-time code enrollment, patient app endpoints, Docker setup and dev scripts | #4 |
+| 2026-10-12 | Sam Selvaraj | Updated docs: AndroidApp is native Android (Java), and the wording no longer assumes the repos are public | — |
+| 2026-10-12 | Sam Selvaraj | Updated CI actions: actions/checkout v7, actions/setup-node v7 | — |
+| 2026-10-12 | Sam Selvaraj | Added a tests line to the PR template | — |
+| 2026-10-12 | Sam Selvaraj | Added `dev` branch flow: PRs go to `dev`, release PRs move `dev` into `main` | — |
+| 2026-10-12 | Sam Selvaraj | Added CI checks (secret scan, data file guard, Markdown lint), .gitignore, PR template and Dependabot | — |
+| 2026-10-12 | Sam Selvaraj | Added README and ARCHITECTURE.md | — |
 
 

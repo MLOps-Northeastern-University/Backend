@@ -11,6 +11,8 @@ def create_patient_with_code(
     db: Session,
     full_name: str,
     phone: str,
+    age: int,
+    sex: str,
     conditions: list[str],
     monitoring_days: int = 30,
     created_by: str | None = None,
@@ -24,6 +26,8 @@ def create_patient_with_code(
     patient = Patient(
         full_name=full_name,
         phone=phone,
+        age=age,
+        sex=sex,
         conditions=conditions,
         created_by=created_by,
     )
