@@ -32,6 +32,15 @@ class Settings(BaseSettings):
     # In .env, write it as a list: STAFF_EMAIL_DOMAINS=["mednova-hospital.org"]
     staff_email_domains: list[str] = ["mednova-hospital.org"]
 
+    # Laptop only, never on Cloud Run. Accept bearer tokens starting with "dev-"
+    # as anonymous patients without asking Firebase, so a phone can test against
+    # a local API before the team's Firebase project is set up.
+    dev_auth: bool = False
+
+    # Laptop only, never on Cloud Run. Serve the /dev page, which shows what the
+    # phone sent and can send things back. It has no sign-in.
+    dev_tools: bool = False
+
     model_config = SettingsConfigDict(env_file=".env")
 
 

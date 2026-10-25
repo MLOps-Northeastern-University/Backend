@@ -20,6 +20,9 @@ def firebase_user(
     """Check 1: is this person signed in to Firebase (Google, email, ...)?"""
     if creds is None:
         raise NOT_SIGNED_IN
+    if settings.dev_auth and creds.credentials.startswith("dev-"):
+        # Laptop testing only (DEV_AUTH): the token itself is the account id
+        return {"uid": creds.credentials, "firebase": {"sign_in_provider": "anonymous"}}
     return verify_firebase_token(creds.credentials)
 
 
