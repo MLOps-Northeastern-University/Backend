@@ -1,34 +1,74 @@
+import base64
+import binascii
 from datetime import UTC, datetime
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from pydantic import TypeAdapter, ValidationError
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.auth import STAFF_ROLES, current_enrollment, firebase_user
 from app.config import settings
 from app.db import get_db
-from app.medicines import current_medicines
+from app.medicines import prescribed_medicines
 from app.models import (
     DoseEvent,
     Enrollment,
+    LabResult,
+    Message,
+    ModelStatus,
+    PatientRequest,
+    Prediction,
     Prescription,
+    ProfileChange,
     QuestionnaireResponse,
+    Reading,
     Recording,
+    WatchChunk,
     utc_now,
 )
 from app.packs import check_answers, load_pack
+from app.phone_models import assigned_model_id, model_entry, model_file
+from app.patient_data import (
+    appointments_for,
+    care_plan_settings,
+    end_monitoring,
+    lab_view,
+    message_view,
+    parse_public_id,
+    request_view,
+    stored_client_ids,
+)
 from app.schemas import (
     CarePlanResponse,
     DosesSaved,
     DoseUpload,
     EnrollRequest,
     EnrollResponse,
+    LabList,
+    MessageList,
+    ModelList,
+    ModelStatusUpload,
+    PredictionUpload,
+    ProfileOut,
+    ProfileResponse,
+    ProfileUpdate,
     PushTokenRequest,
+    ReadingUpload,
     RecordingSaved,
     RecordingUpload,
+    RequestCreate,
+    RequestCreated,
+    RequestList,
     ResponseSaved,
     ResponseUpload,
+    StopSharingRequest,
+    UploadResult,
+    WatchChunkSaved,
+    WatchChunkUpload,
 )
+from app.watch import BadChunk, decode_chunk, sha256_hex
 from app.security import hash_secret, normalize_code
 
 router = APIRouter(prefix="/v1", tags=["Patient app"])
@@ -123,9 +163,9 @@ def get_care_plan(
 ):
     """Everything the app needs to look after this patient: their diseases,
     one condition pack per disease (what data to read, which questions to ask,
-    which safety rules to run), and their current medicines with dose times.
-    Care team, appointments, and lab results are empty until the care portal
-    can add them."""
+    which safety rules to run), their current medicines with dose times, their
+    care team and appointments, and settings such as how the watch records.
+    Lab results come from GET /v1/me/labs."""
     patient = enrollment.patient
     return CarePlanResponse(
         patient_name=patient.full_name,
@@ -133,7 +173,10 @@ def get_care_plan(
         monitoring_days=enrollment.monitoring_days,
         enrolled_at=enrollment.enrolled_at,
         packs=[load_pack(condition) for condition in patient.conditions],
-        prescriptions=current_medicines(db, patient.id),
+        care_team=enrollment.care_team or [],
+        prescriptions=prescribed_medicines(db, patient.id),
+        appointments=appointments_for(db, patient.id),
+        settings=care_plan_settings(enrollment),
     )
 
 
@@ -199,8 +242,20 @@ def upload_responses(
     if problem:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, problem)
 
+    # Sent before and its answer lost: give the first answer again
+    if body.client_id:
+        earlier = db.scalar(
+            select(QuestionnaireResponse).where(
+                QuestionnaireResponse.patient_id == enrollment.patient_id,
+                QuestionnaireResponse.client_id == body.client_id,
+            )
+        )
+        if earlier is not None:
+            return ResponseSaved(id=earlier.id, condition=earlier.condition, pack_version=earlier.pack_version)
+
     response = QuestionnaireResponse(
         patient_id=enrollment.patient_id,
+        client_id=body.client_id,
         condition=body.condition,
         pack_version=pack["version"],
         answers=body.answers,
@@ -240,9 +295,451 @@ def upload_doses(
             status.HTTP_422_UNPROCESSABLE_CONTENT, "One or more medicines aren't on this patient's prescription."
         )
 
-    db.add_all(
-        DoseEvent(patient_id=enrollment.patient_id, medicine_id=dose.medicine_id, taken_at=dose.taken_at)
-        for dose in body.doses
-    )
+    # Doses sent before count as saved, but are stored only once
+    seen = stored_client_ids(db, DoseEvent, enrollment.patient_id, (dose.client_id for dose in body.doses))
+    for dose in body.doses:
+        if dose.client_id and dose.client_id in seen:
+            continue
+        if dose.client_id:
+            seen.add(dose.client_id)
+        db.add(
+            DoseEvent(
+                patient_id=enrollment.patient_id,
+                client_id=dose.client_id,
+                medicine_id=dose.medicine_id,
+                taken_at=dose.taken_at,
+            )
+        )
     db.commit()
     return DosesSaved(saved=len(body.doses))
+
+
+# ---------- What the care team sends the phone ----------
+
+MESSAGES_PER_CALL = 50
+
+
+@router.get("/me/messages", response_model=MessageList, responses=PATIENT_ERRORS)
+def get_messages(
+    after: str | None = Query(default=None, description="The newest message id the app has, like msg_121"),
+    enrollment: Enrollment = Depends(current_enrollment),
+    db: Session = Depends(get_db),
+):
+    """Messages from the care team, oldest first, at most 50 at a time. With
+    after, only the newer ones, and has_more says whether to ask again.
+    Without it, the newest 50."""
+    after_number = parse_public_id("msg", after)
+    query = select(Message).where(Message.patient_id == enrollment.patient_id)
+
+    if after_number is None:
+        newest = db.scalars(query.order_by(Message.id.desc()).limit(MESSAGES_PER_CALL)).all()
+        return MessageList(messages=[message_view(m) for m in reversed(newest)], has_more=False)
+
+    rows = db.scalars(
+        query.where(Message.id > after_number).order_by(Message.id).limit(MESSAGES_PER_CALL + 1)
+    ).all()
+    return MessageList(
+        messages=[message_view(m) for m in rows[:MESSAGES_PER_CALL]],
+        has_more=len(rows) > MESSAGES_PER_CALL,
+    )
+
+
+
+@router.get("/me/labs", response_model=LabList, responses=PATIENT_ERRORS)
+def get_labs(
+    enrollment: Enrollment = Depends(current_enrollment),
+    db: Session = Depends(get_db),
+):
+    """The patient's lab results, newest first."""
+    rows = db.scalars(
+        select(LabResult)
+        .where(LabResult.patient_id == enrollment.patient_id)
+        .order_by(LabResult.collected_on.desc(), LabResult.id.desc())
+    )
+    return LabList(labs=[lab_view(row) for row in rows])
+
+
+@router.get(
+    "/me/labs/{lab_id}/file",
+    response_class=Response,
+    responses={
+        **PATIENT_ERRORS,
+        200: {"content": {"application/pdf": {}}, "description": "The lab report"},
+        404: {"description": "No such lab result for this patient, or it has no file"},
+    },
+)
+def get_lab_file(
+    lab_id: str,
+    enrollment: Enrollment = Depends(current_enrollment),
+    db: Session = Depends(get_db),
+):
+    """The lab report as a PDF."""
+    number = parse_public_id("lab", lab_id)
+    lab = db.get(LabResult, number) if number is not None else None
+    if lab is None or lab.patient_id != enrollment.patient_id or lab.file is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "This result has no file.")
+    return Response(content=lab.file, media_type="application/pdf")
+
+
+# ---------- What the patient changes or asks for ----------
+
+
+@router.post(
+    "/me/requests",
+    status_code=status.HTTP_201_CREATED,
+    response_model=RequestCreated,
+    responses={**PATIENT_ERRORS, 200: {"model": RequestCreated, "description": "Sent before: the first request"}},
+)
+def create_request(
+    body: RequestCreate,
+    response: Response,
+    enrollment: Enrollment = Depends(current_enrollment),
+    db: Session = Depends(get_db),
+):
+    """The patient asks for an appointment, an urgent appointment, or a call
+    back. The same client_id sent again returns the first request with 200."""
+    earlier = db.scalar(
+        select(PatientRequest).where(
+            PatientRequest.patient_id == enrollment.patient_id,
+            PatientRequest.client_id == body.client_id,
+        )
+    )
+    if earlier is None:
+        earlier = PatientRequest(
+            patient_id=enrollment.patient_id,
+            client_id=body.client_id,
+            type=body.type,
+            reason=body.reason,
+            preferred_times=[as_utc_iso(moment) for moment in body.preferred_times],
+        )
+        db.add(earlier)
+        db.commit()
+    else:
+        response.status_code = status.HTTP_200_OK
+
+    view = request_view(earlier)
+    return RequestCreated(request_id=view.request_id, status=view.status, created_at=view.created_at)
+
+
+def as_utc_iso(moment: datetime) -> str:
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    return moment.astimezone(UTC).isoformat()
+
+
+@router.get("/me/requests", response_model=RequestList, responses=PATIENT_ERRORS)
+def get_requests(
+    enrollment: Enrollment = Depends(current_enrollment),
+    db: Session = Depends(get_db),
+):
+    """The patient's requests and what the care team did about each, oldest first."""
+    rows = db.scalars(
+        select(PatientRequest)
+        .where(PatientRequest.patient_id == enrollment.patient_id)
+        .order_by(PatientRequest.id)
+    )
+    return RequestList(requests=[request_view(row) for row in rows])
+
+
+@router.patch("/me/profile", response_model=ProfileResponse, responses=PATIENT_ERRORS)
+def update_profile(
+    body: ProfileUpdate,
+    enrollment: Enrollment = Depends(current_enrollment),
+    db: Session = Depends(get_db),
+):
+    """Change the patient's phone, preferred name, or email. Send only what
+    changes. The version goes up by one on each change."""
+    patient = enrollment.patient
+    sent = body.model_dump(exclude_unset=True)
+    if sent.get("phone", "") is None:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "The phone number can't be removed.")
+
+    changes = {field: value for field, value in sent.items() if getattr(patient, field) != value}
+    if changes:
+        for field, value in changes.items():
+            setattr(patient, field, value)
+        patient.profile_version += 1
+        db.add(ProfileChange(patient_id=patient.id, changes=changes, version=patient.profile_version))
+        db.commit()
+
+    return ProfileResponse(
+        patient=ProfileOut(
+            first_name=patient.full_name.split()[0] if patient.full_name.split() else "",
+            preferred_name=patient.preferred_name,
+            phone=patient.phone,
+            email=patient.email,
+        ),
+        version=patient.profile_version,
+    )
+
+
+@router.post("/me/stop-sharing", status_code=status.HTTP_204_NO_CONTENT, responses=PATIENT_ERRORS)
+def stop_sharing(
+    body: StopSharingRequest | None = None,
+    enrollment: Enrollment = Depends(current_enrollment),
+    db: Session = Depends(get_db),
+):
+    """The patient stops sharing. Monitoring ends at once: every later call
+    from this account answers 403, and the app deletes what it holds."""
+    end_monitoring(enrollment, (body or StopSharingRequest()).reason)
+    db.commit()
+
+
+# ---------- What the phone uploads in batches ----------
+
+# Readings that happen at one moment, and readings over a period
+POINT_METRICS = {"blood_glucose", "weight", "oxygen_saturation", "resting_heart_rate", "respiratory_rate"}
+PERIOD_METRICS = {"heart_rate", "steps", "sleep_session"}
+KNOWN_METRICS = POINT_METRICS | PERIOD_METRICS | {"blood_pressure"}
+
+moment = TypeAdapter(datetime)
+
+
+def parse_time(value) -> datetime | None:
+    """An ISO 8601 time from an upload item, in UTC, or None when missing or unreadable."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = moment.validate_python(value)
+    except ValidationError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+def check_reading(item: dict) -> tuple[str | None, dict]:
+    """A reject code for one reading, or None and its times when it can be stored."""
+    metric = item.get("metric")
+    if metric not in KNOWN_METRICS:
+        return "UNKNOWN_METRIC", {}
+
+    if metric in PERIOD_METRICS:
+        times = {"start": parse_time(item.get("start")), "end": parse_time(item.get("end"))}
+        if times["start"] is None or times["end"] is None:
+            return "MISSING_FIELD", {}
+        return None, times
+
+    times = {"time": parse_time(item.get("time"))}
+    if times["time"] is None:
+        return "MISSING_FIELD", {}
+    needed = ("systolic", "diastolic") if metric == "blood_pressure" else ("value",)
+    if any(item.get(field) is None for field in needed):
+        return "MISSING_FIELD", {}
+    return None, times
+
+
+def store_batch(db: Session, model, patient_id, items: list[dict], check, make_row) -> UploadResult:
+    """Check each item on its own, store the good ones once each, and say why
+    the others weren't stored. An item already stored counts as accepted."""
+    client_ids = [item.get("client_id") if isinstance(item, dict) else None for item in items]
+    seen = stored_client_ids(db, model, patient_id, [c for c in client_ids if isinstance(c, str)])
+    accepted, rejected = 0, []
+
+    for index, item in enumerate(items):
+        client_id = client_ids[index] if isinstance(client_ids[index], str) else None
+        code, fields = check(item) if isinstance(item, dict) else ("BAD_ITEM", {})
+        if code is None and client_id is not None and len(client_id) > 128:
+            code = "BAD_CLIENT_ID"
+        if code:
+            rejected.append({"index": index, "client_id": client_id, "code": code})
+            continue
+        accepted += 1
+        if client_id is not None and client_id in seen:
+            continue
+        if client_id is not None:
+            seen.add(client_id)
+        db.add(make_row(item, client_id, fields))
+
+    try:
+        db.commit()
+    except IntegrityError:
+        # The same items arrived twice at once; the other call stored them
+        db.rollback()
+    return UploadResult(accepted=accepted, rejected=rejected)
+
+
+@router.post(
+    "/me/readings",
+    status_code=status.HTTP_201_CREATED,
+    response_model=UploadResult,
+    responses=PATIENT_ERRORS,
+)
+def upload_readings(
+    body: ReadingUpload,
+    enrollment: Enrollment = Depends(current_enrollment),
+    db: Session = Depends(get_db),
+):
+    """Save health readings from Health Connect or typed in, at most 500 per call.
+
+    Each item has a metric and either a time (blood_glucose, weight,
+    oxygen_saturation, resting_heart_rate, respiratory_rate, blood_pressure)
+    or a start and end (heart_rate, steps, sleep_session). Items with an
+    unknown metric (UNKNOWN_METRIC) or without their times or values
+    (MISSING_FIELD) are listed in rejected; the others are stored. Values
+    aren't range-checked here, since the phone already does."""
+
+    def make_row(item, client_id, times):
+        return Reading(
+            patient_id=enrollment.patient_id,
+            client_id=client_id,
+            metric=item["metric"],
+            payload=item,
+            **times,
+        )
+
+    return store_batch(db, Reading, enrollment.patient_id, body.readings, check_reading, make_row)
+
+
+def check_prediction(item: dict) -> tuple[str | None, dict]:
+    model_id = item.get("model_id")
+    if not isinstance(model_id, str) or not model_id or len(model_id) > 100:
+        return "MISSING_FIELD", {}
+    return None, {"made_at": parse_time(item.get("made_at"))}
+
+
+@router.post(
+    "/me/predictions",
+    status_code=status.HTTP_201_CREATED,
+    response_model=UploadResult,
+    responses=PATIENT_ERRORS,
+)
+def upload_predictions(
+    body: PredictionUpload,
+    enrollment: Enrollment = Depends(current_enrollment),
+    db: Session = Depends(get_db),
+):
+    """Save what the model on the phone worked out, with its inputs, at most 500 per call."""
+
+    def make_row(item, client_id, fields):
+        pack_id = item.get("pack_id")
+        output = item.get("output")
+        return Prediction(
+            patient_id=enrollment.patient_id,
+            client_id=client_id,
+            model_id=item["model_id"],
+            pack_id=pack_id[:40] if isinstance(pack_id, str) else None,
+            output=output if isinstance(output, list) else None,
+            payload=item,
+            **fields,
+        )
+
+    return store_batch(db, Prediction, enrollment.patient_id, body.predictions, check_prediction, make_row)
+
+
+@router.post(
+    "/me/watch-chunks",
+    status_code=status.HTTP_201_CREATED,
+    response_model=WatchChunkSaved,
+    responses={
+        **PATIENT_ERRORS,
+        403: {"description": "Not linked to a patient, monitoring ended, or not a Parkinson's patient"},
+        422: {"description": "The data isn't a CLA1 chunk, or doesn't match its sha256 or sample count"},
+    },
+)
+def upload_watch_chunk(
+    body: WatchChunkUpload,
+    enrollment: Enrollment = Depends(current_enrollment),
+    db: Session = Depends(get_db),
+):
+    """Save one chunk of continuous wrist movement from the watch (about ten
+    minutes). Only for patients monitored for Parkinson's. The same client_id
+    sent again answers with the first chunk's id."""
+    if "parkinsons" not in enrollment.patient.conditions:
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN, "Watch data is only for Parkinson's patients."
+        )
+
+    try:
+        data = base64.b64decode(body.data, validate=True)
+    except (binascii.Error, ValueError):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "data isn't base64.") from None
+    if sha256_hex(data) != body.sha256:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "The chunk doesn't match its sha256.")
+    try:
+        chunk = decode_chunk(data)
+    except BadChunk:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "The chunk isn't a CLA1 chunk.") from None
+    if chunk["samples"] != body.samples:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "The chunk doesn't match its sample count.")
+
+    def earlier():
+        return db.scalar(
+            select(WatchChunk).where(
+                WatchChunk.patient_id == enrollment.patient_id, WatchChunk.client_id == body.client_id
+            )
+        )
+
+    saved = earlier()
+    if saved is None:
+        saved = WatchChunk(
+            patient_id=enrollment.patient_id,
+            client_id=body.client_id,
+            start=body.start,
+            end=body.end,
+            start_ms=body.start_ms,
+            rate_hz=body.rate_hz,
+            units=body.units,
+            counts_per_g=body.counts_per_g,
+            samples=body.samples,
+            wrist=body.wrist,
+            worn_minutes=body.worn_minutes,
+            format=body.format,
+            sha256=body.sha256,
+            data=data,
+            mean_magnitude_g=chunk["mean_magnitude_g"],
+        )
+        db.add(saved)
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            saved = earlier()
+
+    return WatchChunkSaved(id=saved.id, client_id=saved.client_id)
+
+
+# ---------- The model the phone runs ----------
+
+
+@router.get("/me/models", response_model=ModelList, responses=PATIENT_ERRORS)
+def get_models(enrollment: Enrollment = Depends(current_enrollment)):
+    """The model this patient's phone should run, with its file's sha256 and
+    test cases the phone checks before using it. Empty when there is none."""
+    model_id = assigned_model_id(enrollment)
+    entry = model_entry(model_id) if model_id else None
+    return ModelList(models=[entry] if entry else [])
+
+
+@router.get(
+    "/me/models/{model_id}/file",
+    response_class=Response,
+    responses={
+        **PATIENT_ERRORS,
+        200: {"content": {"application/octet-stream": {}}, "description": "The .tflite file"},
+        404: {"description": "Not a model for this patient"},
+    },
+)
+def get_model_file(model_id: str, enrollment: Enrollment = Depends(current_enrollment)):
+    """The model file, with its sha256 in the X-Model-SHA256 header. The
+    current model and the one before it can be downloaded."""
+    allowed = {assigned_model_id(enrollment), enrollment.previous_model_id} - {None}
+    path = model_file(model_id) if model_id in allowed else None
+    if path is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "No such model for this patient.")
+    data = path.read_bytes()
+    return Response(
+        content=data,
+        media_type="application/octet-stream",
+        headers={"X-Model-SHA256": sha256_hex(data)},
+    )
+
+
+@router.post("/me/models/status", status_code=status.HTTP_204_NO_CONTENT, responses=PATIENT_ERRORS)
+def post_model_status(
+    body: ModelStatusUpload,
+    enrollment: Enrollment = Depends(current_enrollment),
+    db: Session = Depends(get_db),
+):
+    """What the phone did with a model: started using it, refused it (wrong
+    sha256, failed test cases), or went back to the one before."""
+    db.add(ModelStatus(patient_id=enrollment.patient_id, **body.model_dump()))
+    db.commit()

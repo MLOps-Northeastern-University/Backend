@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import date, datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -11,6 +11,10 @@ Sex = Literal["female", "male", "other"]
 
 # A time of day, 24-hour clock: "08:00", "20:30"
 TimeOfDay = Annotated[str, Field(pattern=r"^([01][0-9]|2[0-3]):[0-5][0-9]$")]
+
+# The phone's own id for an item it uploads. Sending the same one again is safe:
+# the item is stored once.
+ClientId = Annotated[str, Field(min_length=1, max_length=128, examples=["7f1c2e9a-5b0d-4c1e-9a61-3c3f7f2d8b10"])]
 
 
 # ---------- Medicines (used by both sides) ----------
@@ -38,6 +42,13 @@ class MedicineOut(Medicine):
     id: UUID
 
 
+class PrescribedMedicine(MedicineOut):
+    """A medicine in the patient's care plan, with who prescribed it and when."""
+
+    prescribed_by: str | None = Field(examples=["Dr. Priya Raman"])
+    updated_at: datetime | None
+
+
 # ---------- Patient app ----------
 
 class EnrollRequest(BaseModel):
@@ -60,11 +71,14 @@ class CarePlanResponse(BaseModel):
     monitoring_days: int
     enrolled_at: datetime | None
     packs: list[dict]
-    # Filled in later, once the care portal can add them
     care_team: list[dict] = []
-    prescriptions: list[MedicineOut] = []
+    prescriptions: list[PrescribedMedicine] = []
     appointments: list[dict] = []
+    # The app reads lab results from GET /v1/me/labs
     lab_results: list[dict] = []
+    # {"checkin_time": null, "sync_interval_minutes": 60, "watch": {...}}. checkin_time
+    # null means the pack's own time. watch is only there for Parkinson's patients.
+    settings: dict = {}
 
 
 class Sample(BaseModel):
@@ -115,6 +129,7 @@ class ResponseUpload(BaseModel):
     types come from the condition pack, and the API checks them against it."""
 
     condition: Condition = Field(examples=["parkinsons"])
+    client_id: ClientId | None = None
     answered_at: datetime = Field(examples=[1760900000])
     answers: dict[str, int | bool] = Field(
         min_length=1,
@@ -132,6 +147,7 @@ class Dose(BaseModel):
     """The patient took one dose. Which medicine, by its id from the care plan."""
 
     medicine_id: UUID
+    client_id: ClientId | None = None
     taken_at: datetime = Field(examples=[1760900000])
 
 
@@ -143,6 +159,147 @@ class DoseUpload(BaseModel):
 
 class DosesSaved(BaseModel):
     saved: int
+
+
+class MessageOut(BaseModel):
+    id: str = Field(examples=["msg_121"])
+    type: Literal["nudge", "review", "request_update", "appointment", "lab_result", "checkin_request"]
+    created_at: datetime
+    title: str
+    body: str
+    action: dict | None = Field(examples=[None, {"open": "checkin"}])
+
+
+class MessageList(BaseModel):
+    messages: list[MessageOut]
+    has_more: bool
+
+
+class LabOut(BaseModel):
+    id: str = Field(examples=["lab_14"])
+    test_name: str
+    value: float | None
+    unit: str | None
+    reference_range: str | None
+    flag: Literal["low", "normal", "high"]
+    collected_on: date
+    note: str | None
+    has_file: bool
+
+
+class LabList(BaseModel):
+    labs: list[LabOut]
+
+
+RequestType = Literal["appointment", "urgent_appointment", "call_back"]
+RequestStatus = Literal["open", "scheduled", "called_back", "closed"]
+
+
+class RequestCreate(BaseModel):
+    """The patient asks the care team for an appointment or a call back."""
+
+    client_id: ClientId
+    type: RequestType
+    reason: str = Field(min_length=1, max_length=500, examples=["I feel dizzy after my morning dose"])
+    preferred_times: list[datetime] = Field(default=[], max_length=3)
+
+    @field_validator("reason")
+    @classmethod
+    def not_blank(cls, reason: str) -> str:
+        if not reason.strip():
+            raise ValueError("reason can't be blank")
+        return reason.strip()
+
+
+class RequestCreated(BaseModel):
+    request_id: str = Field(examples=["req_88"])
+    status: RequestStatus
+    created_at: datetime
+
+
+class RequestOut(RequestCreated):
+    type: RequestType
+    updated_at: datetime | None
+    appointment_id: str | None = Field(examples=["apt_32"])
+    note: str | None
+
+
+class RequestList(BaseModel):
+    requests: list[RequestOut]
+
+
+class ProfileUpdate(BaseModel):
+    """What the patient may change from the app. Send only the fields that change."""
+
+    model_config = {"extra": "forbid"}
+
+    phone: str | None = Field(default=None, min_length=7, max_length=30, pattern=r"^[0-9+\-(). ]+$")
+    preferred_name: str | None = Field(default=None, max_length=120)
+    email: str | None = Field(default=None, max_length=200)
+
+
+class ProfileOut(BaseModel):
+    first_name: str
+    preferred_name: str | None
+    phone: str | None
+    email: str | None
+
+
+class ProfileResponse(BaseModel):
+    patient: ProfileOut
+    version: int
+
+
+class StopSharingRequest(BaseModel):
+    reason: str = Field(default="patient_choice", max_length=40)
+
+
+class ReadingUpload(BaseModel):
+    """Health readings since the last sync. Each item is checked on its own
+    (see POST /v1/me/readings), so one bad item doesn't stop the others."""
+
+    readings: list[dict] = Field(max_length=500)
+
+
+class PredictionUpload(BaseModel):
+    predictions: list[dict] = Field(max_length=500)
+
+
+class Rejected(BaseModel):
+    index: int
+    client_id: str | None
+    code: str = Field(examples=["UNKNOWN_METRIC"])
+
+
+class UploadResult(BaseModel):
+    """How many items were stored (or were already stored), and why the others weren't."""
+
+    accepted: int
+    rejected: list[Rejected]
+
+
+class WatchChunkUpload(BaseModel):
+    """About ten minutes of continuous wrist movement from the watch. data is
+    the chunk as the app packs it (CLA1 + gzip), in base64."""
+
+    client_id: ClientId = Field(examples=["watch:1761379200000:100:60000"])
+    start: datetime
+    end: datetime
+    start_ms: int
+    rate_hz: int = Field(ge=1, le=1000)
+    units: str = Field(default="g", max_length=10)
+    counts_per_g: int = Field(ge=1)
+    samples: int = Field(ge=1)
+    wrist: str = Field(max_length=20, examples=["most_affected"])
+    worn_minutes: int = Field(ge=0)
+    format: Literal["CLA1+gzip"]
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    data: str = Field(max_length=8_000_000)
+
+
+class WatchChunkSaved(BaseModel):
+    id: UUID
+    client_id: str
 
 
 # ---------- Care portal ----------
@@ -221,3 +378,18 @@ class PrescriptionUpdate(BaseModel):
     current list; an empty list stops all medicines."""
 
     medicines: list[Medicine] = Field(max_length=20)
+
+
+class ModelList(BaseModel):
+    """The models the phone should have, one per pack that has one."""
+
+    models: list[dict]
+
+
+class ModelStatusUpload(BaseModel):
+    model_id: str = Field(min_length=1, max_length=100)
+    status: str = Field(min_length=1, max_length=30, examples=["active"])
+    reason: str | None = Field(default=None, max_length=500)
+    previous_model_id: str | None = Field(default=None, max_length=100)
+    app_version: str | None = Field(default=None, max_length=30)
+    at: datetime | None = None

@@ -8,8 +8,8 @@ from sqlalchemy.orm import Session, contains_eager
 from app.auth import current_staff
 from app.db import get_db
 from app.enrollment import create_patient_with_code
-from app.medicines import current_medicines
-from app.models import Enrollment, Patient, Prescription, as_utc, utc_now
+from app.medicines import current_medicines, replace_prescription
+from app.models import Enrollment, Patient, as_utc
 from app.schemas import (
     CreatePatientRequest,
     CreatePatientResponse,
@@ -178,29 +178,4 @@ def set_prescription(
     if db.get(Patient, patient_id) is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No patient with this ID.")
 
-    now = utc_now()
-
-    # End everything the patient is taking now
-    current = db.scalars(
-        select(Prescription).where(
-            Prescription.patient_id == patient_id, Prescription.ended_at.is_(None)
-        )
-    )
-    for old in current:
-        old.ended_at = now
-
-    # Start the new list
-    db.add_all(
-        Prescription(
-            patient_id=patient_id,
-            name=medicine.name,
-            dose=medicine.dose,
-            times=medicine.times,
-            prescribed_by=staff["uid"],
-            started_at=now,
-        )
-        for medicine in body.medicines
-    )
-    db.commit()
-
-    return current_medicines(db, patient_id)
+    return replace_prescription(db, patient_id, body.medicines, prescribed_by=staff["uid"])
