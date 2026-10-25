@@ -2,7 +2,7 @@
 
 The server side of MedNova. It receives data from the patient app, stores it per patient, and serves it to Careportal. Later it will also run the model from MLModel on incoming data.
 
-> **Status:** in development. Sign-in, enrollment, and the first patient app and Careportal endpoints are built. Data uploads and the model come next.
+> **Status:** in development. Sign-in, enrollment, every call the patient app makes, and the first Careportal endpoints are built. A local `/dev` page shows what a phone sends and can send things back. Pushes, Cloud Storage, and running the model on the server come next.
 
 ## What this repo does
 
@@ -10,7 +10,8 @@ The server side of MedNova. It receives data from the patient app, stores it per
 - Links each patient's account to their record using a one-time code from the discharge sheet
 - Lets Careportal create patients and view their details
 - Gives the patient app its care plan: the patient's conditions and condition packs
-- Will accept watch data, medication logs, and check-ins from the patient app, and run the model on them
+- Accepts health readings, watch data, doses, check-ins, requests, and model results from the patient app
+- Sends the app its care team, appointments, messages, lab results, and which model to run
 
 ## Related repos
 
@@ -59,6 +60,55 @@ $env:TEST_DATABASE_URL = "$db/mednova_test"
 pytest
 ```
 
+## Testing with a phone, without Firebase
+
+Two switches let the real app talk to the API on your laptop before the team's Firebase project is set up. Both are laptop only: never set them on Cloud Run.
+
+| Setting | What it does |
+|---|---|
+| `DEV_AUTH=true` | A bearer token that starts with `dev-` signs in as an anonymous patient without asking Firebase. Every other token still goes to Firebase. |
+| `DEV_TOOLS=true` | Serves the `/dev` page. It has no sign-in. |
+
+```bash
+docker compose up -d db
+cp .env.example .env            # then set DEV_AUTH=true and DEV_TOOLS=true
+python -m scripts.reset_db      # after every model change: there are no migrations
+uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+adb reverse tcp:8000 tcp:8000   # the phone's 127.0.0.1:8000 is now the laptop's
+```
+
+Build the app (AndroidApp) against it:
+
+```bash
+./gradlew :app:installDebug -PcareloopApiMode=http -PcareloopApiBaseUrl=http://127.0.0.1:8000 -PcareloopDevAuth=true
+```
+
+If another PostgreSQL already uses port 5432 on your laptop, map the container to another port (for example `5433:5432`) and change `DATABASE_URL` in `.env` to match.
+
+**The `/dev` page** (<http://127.0.0.1:8000/dev>) refreshes every 3 seconds, and pauses while you type in a form.
+
+- **Patients:** each patient's conditions, status, one-time code (for patients made on this page, while the API runs), whether a push token is saved, and the newest thing their phone sent.
+- **To the phone:** create a patient, set the care team, add or cancel an appointment, send a message, add a lab result with a PDF, change the prescription, answer a request, set the watch settings, choose the phone model, and end monitoring.
+- **From the phone:** the newest 20 readings, check-ins, doses, predictions, watch chunks, requests, profile changes, model statuses, and whether the patient stopped sharing.
+
+The phone picks up changes at its next sync: when the app opens, on **Sync now** on Today, and every hour. There are no pushes yet, so tap Sync now to see a change at once.
+
+**What it looks like** (a Pixel 8 on USB, 2026-10-25):
+
+| Saving the care team on `/dev` | The phone before Sync now | The phone after Sync now |
+|---|---|---|
+| ![The To the phone forms on the dev page](docs/screenshots/dev-to-the-phone.jpg) | ![Care tab with no care team](docs/screenshots/phone-before-care-team.png) | ![Care tab with the care team](docs/screenshots/phone-after-care-team.png) |
+
+What the phone sent, on `/dev` (Health Connect steps, and the phone model it downloaded and turned on):
+
+![The From the phone tables on the dev page](docs/screenshots/dev-from-the-phone.jpg)
+
+Each call in the API's terminal: enroll, the care plan, readings, messages, requests, and the model file:
+
+![The API's terminal while the phone syncs](docs/screenshots/backend-terminal.jpg)
+
+**Phone models:** `.tflite` files are kept out of git. To serve the demo model, copy `AndroidApp/app/src/main/assets/demo/models/parkinsons-risk-demo-v*.tflite` into a `models/` folder here. Without them the app is told there is no model.
+
 ## Configuration
 
 Copy `.env.example` to `.env` and fill in local values. Never commit real secrets. They live in GitHub and cloud secret stores.
@@ -69,6 +119,8 @@ For local development you also need the Firebase service account key, saved in t
 
 The API spec is generated from the code and is the contract the app and portal are built against. Change it only through a reviewed PR. While the API runs, the full spec is at `/docs`.
 
+Every upload item carries a `client_id`. Sending the same one again is safe: the item counts as accepted and is stored once.
+
 Every request except `/healthz` sends `Authorization: Bearer <Firebase ID token>`. Patients sign in with Google or email. Staff sign in with a hospital email and need a `nurse` or `doctor` role.
 
 | Endpoint | Used by | What it does |
@@ -76,10 +128,23 @@ Every request except `/healthz` sends `Authorization: Bearer <Firebase ID token>
 | `GET /healthz` | Cloud Run | Checks the API is running |
 | `POST /v1/enroll` | Patient app | Links the signed-in account to a patient with the one-time code |
 | `POST /v1/me/push-token` | Patient app | Saves the phone's push notification token |
-| `GET /v1/me/care-plan` | Patient app | The patient's conditions and condition packs |
+| `GET /v1/me/care-plan` | Patient app | The patient's conditions, condition packs, medicines, care team, appointments, and settings |
 | `POST /v1/me/recordings` | Patient app | Saves one watch movement task (accelerometer samples) |
 | `POST /v1/me/responses` | Patient app | Saves answers to a condition's daily questions |
 | `POST /v1/me/doses` | Patient app | Saves when the patient took each medicine |
+| `POST /v1/me/readings` | Patient app | Saves health readings (steps, heart rate, sleep, glucose, blood pressure, weight, ...), up to 500 per call, and lists the ones it rejected |
+| `POST /v1/me/predictions` | Patient app | Saves results of the model on the phone, up to 500 per call |
+| `POST /v1/me/watch-chunks` | Patient app | Saves about ten minutes of continuous wrist movement (Parkinson's only), checked against its sha256 |
+| `GET /v1/me/messages?after=` | Patient app | Messages from the care team newer than the given id, 50 at a time |
+| `GET /v1/me/labs` | Patient app | Lab results |
+| `GET /v1/me/labs/{id}/file` | Patient app | A lab report as a PDF |
+| `POST /v1/me/requests` | Patient app | Asks for an appointment, an urgent appointment, or a call back |
+| `GET /v1/me/requests` | Patient app | The patient's requests and what the care team did |
+| `PATCH /v1/me/profile` | Patient app | Changes the patient's phone, preferred name, or email |
+| `POST /v1/me/stop-sharing` | Patient app | Ends monitoring; every later call answers 403 |
+| `GET /v1/me/models` | Patient app | The model the phone should run, with its sha256 and test cases |
+| `GET /v1/me/models/{id}/file` | Patient app | The model file, with an `X-Model-SHA256` header |
+| `POST /v1/me/models/status` | Patient app | What the phone did with a model (active, rejected, rolled back) |
 | `POST /v1/staff/patients` | Careportal | Creates a patient and their one-time code |
 | `GET /v1/staff/patients` | Careportal | Lists patients, with search and status filter |
 | `GET /v1/staff/patients/{id}` | Careportal | Shows one patient, with their current medicines |
@@ -126,6 +191,11 @@ Newest first. One row per merged PR.
 
 | Date | Who | What changed | PR |
 |---|---|---|---|
+| 2026-10-25 | Ayush Varma | Added screenshots of a real phone run (`docs/screenshots/`) and README steps for testing the app against a local API | - |
+| 2026-10-25 | Ayush Varma | Added tests for every new patient app call (own data only, repeated `client_id`) and for the `/dev` forms | - |
+| 2026-10-25 | Ayush Varma | Added the local `/dev` page (`DEV_TOOLS`): every patient with their code and status, what each phone sent, and forms to send care team, appointments, messages, labs, prescriptions, request answers, watch settings, and the phone model | - |
+| 2026-10-25 | Ayush Varma | Added the rest of the patient app's calls: readings, predictions, watch chunks, messages, labs, requests, profile, stop sharing, and the phone model; care team, appointments, prescriber and watch settings in the care plan; `client_id` repeat protection on every upload | - |
+| 2026-10-25 | Ayush Varma | Added dev sign-in (`DEV_AUTH`): `dev-` tokens sign in without Firebase, laptop only | - |
 | 2026-10-20 | Dhruv Puri | Added test scripts: `sign_up_test_user` (create a Firebase test account) and `enroll_test_patient` (nurse creates a patient and prescription, patient enrolls, through the API) | — |
 | 2026-10-20 | Dhruv Puri | Added medication: prescriptions set by staff (`PUT /v1/staff/patients/{id}/prescription`, old versions kept), medicines in the care plan and patient page, and dose times from the patient (`POST /v1/me/doses`) | — |
 | 2026-10-20 | Dhruv Puri | Added daily question answers (`POST /v1/me/responses`), checked against the patient's condition pack | — |
