@@ -1,10 +1,31 @@
-from datetime import UTC, datetime, timedelta
+import base64
+import hashlib
+from datetime import UTC, date, datetime, timedelta
 from uuid import UUID
 
-from sqlalchemy import select
+import pytest
+from sqlalchemy import func, select
 
+from app import auth
+from app.config import settings
 from app.enrollment import create_patient_with_code
-from app.models import DoseEvent, Prescription, QuestionnaireResponse, Recording
+from app.firebase import NOT_SIGNED_IN
+from app.models import (
+    Appointment,
+    DoseEvent,
+    LabResult,
+    Message,
+    ModelStatus,
+    PatientRequest,
+    Prediction,
+    Prescription,
+    ProfileChange,
+    QuestionnaireResponse,
+    Reading,
+    Recording,
+    WatchChunk,
+)
+from app.watch import encode_chunk
 
 
 def make_patient(db, conditions=None):
@@ -260,9 +281,12 @@ def test_care_plan_lists_current_medicines(client, db, sign_in, patient_user):
 
     response = client.get("/v1/me/care-plan")
 
-    assert response.json()["prescriptions"] == [
-        {"id": str(medicine.id), "name": "Levodopa/Carbidopa", "dose": "100/25 mg", "times": ["08:00", "20:00"]}
-    ]
+    [listed] = response.json()["prescriptions"]
+    assert listed["id"] == str(medicine.id)
+    assert listed["name"] == "Levodopa/Carbidopa"
+    assert listed["times"] == ["08:00", "20:00"]
+    assert listed["prescribed_by"] == "nurse-uid-1"
+    assert listed["updated_at"] is not None
 
 
 def test_upload_doses_saves_time_taken(client, db, sign_in, patient_user):
@@ -292,3 +316,559 @@ def test_dose_for_someone_elses_medicine_rejected(client, db, sign_in, patient_u
     )
 
     assert response.status_code == 422
+
+
+# ---------- Dev sign-in ----------
+
+
+def test_dev_token_signs_in_when_dev_auth_is_on(client, monkeypatch):
+    monkeypatch.setattr(settings, "dev_auth", True)
+
+    response = client.get("/v1/me/care-plan", headers={"Authorization": "Bearer dev-test1"})
+
+    # Signed in, but not linked to a patient yet
+    assert response.status_code == 403
+    assert "isn't linked" in response.json()["detail"]
+
+
+def test_dev_token_refused_when_dev_auth_is_off(client, monkeypatch):
+    monkeypatch.setattr(settings, "dev_auth", False)
+
+    def firebase_says_no(token):
+        raise NOT_SIGNED_IN
+
+    monkeypatch.setattr(auth, "verify_firebase_token", firebase_says_no)
+
+    response = client.get("/v1/me/care-plan", headers={"Authorization": "Bearer dev-test1"})
+
+    assert response.status_code == 401
+
+
+# ---------- Care plan additions ----------
+
+
+def enrolled(client, db, sign_in, user, conditions=("parkinsons",)):
+    patient, code = make_patient(db, conditions=list(conditions))
+    sign_in(user)
+    assert client.post("/v1/enroll", json={"code": code}).status_code == 200
+    db.refresh(patient)
+    return patient
+
+
+def test_care_plan_has_care_team_appointments_and_watch_settings(client, db, sign_in, patient_user):
+    patient = enrolled(client, db, sign_in, patient_user)
+    patient.enrollment.care_team = [{"doctor": "Dr. Priya Raman", "hospital": "CRMC"}]
+    patient.enrollment.watch_settings = {"rate_hz": 50, "wrist": "left"}
+    db.add(Appointment(
+        patient_id=patient.id,
+        start=datetime(2026, 11, 20, 15, 30, tzinfo=UTC),
+        end=datetime(2026, 11, 20, 16, 0, tzinfo=UTC),
+        type="video",
+        with_whom="Dr. Priya Raman",
+        video_url="https://meet.example.com/abc",
+    ))
+    db.commit()
+
+    plan = client.get("/v1/me/care-plan").json()
+
+    assert plan["care_team"] == [{"doctor": "Dr. Priya Raman", "hospital": "CRMC"}]
+    [appointment] = plan["appointments"]
+    assert appointment["id"].startswith("apt_")
+    assert appointment["start"] == "2026-11-20T15:30:00Z"
+    assert appointment["with"] == "Dr. Priya Raman"
+    assert appointment["status"] == "confirmed"
+    # The care team's changes, over the app's defaults
+    assert plan["settings"]["watch"] == {
+        "rate_hz": 50, "chunk_minutes": 10, "from": "06:00", "to": "23:00", "wrist": "left"
+    }
+    assert plan["settings"]["sync_interval_minutes"] == 60
+
+
+def test_watch_settings_only_for_parkinsons(client, db, sign_in, patient_user):
+    enrolled(client, db, sign_in, patient_user, conditions=["heart_failure"])
+
+    plan = client.get("/v1/me/care-plan").json()
+
+    assert "watch" not in plan["settings"]
+
+
+def test_care_plan_shows_only_own_appointments(client, db, sign_in, patient_user):
+    enrolled(client, db, sign_in, patient_user)
+    other, _ = make_patient(db)
+    db.add(Appointment(
+        patient_id=other.id,
+        start=datetime(2026, 11, 20, 15, 30, tzinfo=UTC),
+        end=datetime(2026, 11, 20, 16, 0, tzinfo=UTC),
+        type="in_person",
+    ))
+    db.commit()
+
+    assert client.get("/v1/me/care-plan").json()["appointments"] == []
+
+
+# ---------- Messages ----------
+
+
+def add_messages(db, patient, count):
+    rows = [Message(patient_id=patient.id, type="review", title=f"Message {n}", body="") for n in range(count)]
+    db.add_all(rows)
+    db.commit()
+    return rows
+
+
+def test_messages_after_an_id_oldest_first(client, db, sign_in, patient_user):
+    patient = enrolled(client, db, sign_in, patient_user)
+    first, second, third = add_messages(db, patient, 3)
+
+    everything = client.get("/v1/me/messages").json()
+    newer = client.get("/v1/me/messages", params={"after": f"msg_{first.id}"}).json()
+
+    assert [m["title"] for m in everything["messages"]] == ["Message 0", "Message 1", "Message 2"]
+    assert [m["id"] for m in newer["messages"]] == [f"msg_{second.id}", f"msg_{third.id}"]
+    assert newer["has_more"] is False
+
+
+def test_messages_come_50_at_a_time(client, db, sign_in, patient_user):
+    patient = enrolled(client, db, sign_in, patient_user)
+    rows = add_messages(db, patient, 52)
+
+    page = client.get("/v1/me/messages", params={"after": f"msg_{rows[0].id}"}).json()
+    newest = client.get("/v1/me/messages").json()
+
+    assert len(page["messages"]) == 50
+    assert page["has_more"] is True
+    # Without after: the newest 50
+    assert newest["messages"][-1]["title"] == "Message 51"
+    assert len(newest["messages"]) == 50
+
+
+def test_messages_are_only_your_own(client, db, sign_in, patient_user):
+    enrolled(client, db, sign_in, patient_user)
+    other, _ = make_patient(db)
+    add_messages(db, other, 2)
+
+    assert client.get("/v1/me/messages").json()["messages"] == []
+
+
+# ---------- Lab results ----------
+
+PDF = b"%PDF-1.4 test report"
+
+
+def add_lab(db, patient, file=PDF):
+    lab = LabResult(
+        patient_id=patient.id,
+        test_name="Vitamin B12",
+        value=310,
+        unit="pg/mL",
+        reference_range="200 to 900",
+        flag="normal",
+        collected_on=date(2026, 10, 20),
+        file=file,
+    )
+    db.add(lab)
+    db.commit()
+    return lab
+
+
+def test_labs_listed_with_their_file(client, db, sign_in, patient_user):
+    patient = enrolled(client, db, sign_in, patient_user)
+    lab = add_lab(db, patient)
+
+    [listed] = client.get("/v1/me/labs").json()["labs"]
+    file = client.get(f"/v1/me/labs/lab_{lab.id}/file")
+
+    assert listed["id"] == f"lab_{lab.id}"
+    assert listed["has_file"] is True
+    assert listed["collected_on"] == "2026-10-20"
+    assert file.status_code == 200
+    assert file.headers["content-type"] == "application/pdf"
+    assert file.content == PDF
+
+
+def test_lab_without_file_is_404(client, db, sign_in, patient_user):
+    patient = enrolled(client, db, sign_in, patient_user)
+    lab = add_lab(db, patient, file=None)
+
+    assert client.get("/v1/me/labs").json()["labs"][0]["has_file"] is False
+    assert client.get(f"/v1/me/labs/lab_{lab.id}/file").status_code == 404
+
+
+def test_someone_elses_lab_is_hidden(client, db, sign_in, patient_user):
+    enrolled(client, db, sign_in, patient_user)
+    other, _ = make_patient(db)
+    lab = add_lab(db, other)
+
+    assert client.get("/v1/me/labs").json()["labs"] == []
+    assert client.get(f"/v1/me/labs/lab_{lab.id}/file").status_code == 404
+
+
+# ---------- Requests ----------
+
+REQUEST = {
+    "client_id": "request-1",
+    "type": "urgent_appointment",
+    "reason": "Dizzy after my morning dose",
+    "preferred_times": ["2026-11-15T14:00:00Z"],
+}
+
+
+def test_request_created_then_listed(client, db, sign_in, patient_user):
+    enrolled(client, db, sign_in, patient_user)
+
+    created = client.post("/v1/me/requests", json=REQUEST)
+    listed = client.get("/v1/me/requests").json()["requests"]
+
+    assert created.status_code == 201
+    assert created.json()["status"] == "open"
+    assert listed[0]["request_id"] == created.json()["request_id"]
+    assert listed[0]["type"] == "urgent_appointment"
+    assert listed[0]["appointment_id"] is None
+
+
+def test_same_request_sent_twice_is_stored_once(client, db, sign_in, patient_user):
+    enrolled(client, db, sign_in, patient_user)
+
+    first = client.post("/v1/me/requests", json=REQUEST)
+    again = client.post("/v1/me/requests", json=REQUEST)
+
+    assert again.status_code == 200
+    assert again.json()["request_id"] == first.json()["request_id"]
+    assert db.scalar(select(func.count(PatientRequest.id))) == 1
+
+
+def test_request_type_and_reason_checked(client, db, sign_in, patient_user):
+    enrolled(client, db, sign_in, patient_user)
+
+    wrong_type = client.post("/v1/me/requests", json={**REQUEST, "type": "refill"})
+    blank = client.post("/v1/me/requests", json={**REQUEST, "client_id": "r2", "reason": "   "})
+    too_many_times = client.post(
+        "/v1/me/requests", json={**REQUEST, "client_id": "r3", "preferred_times": [REQUEST["preferred_times"][0]] * 4}
+    )
+
+    assert wrong_type.status_code == 422
+    assert blank.status_code == 422
+    assert too_many_times.status_code == 422
+
+
+def test_requests_are_only_your_own(client, db, sign_in, patient_user, other_patient_user):
+    enrolled(client, db, sign_in, patient_user)
+    client.post("/v1/me/requests", json=REQUEST)
+
+    enrolled(client, db, sign_in, other_patient_user)
+
+    assert client.get("/v1/me/requests").json()["requests"] == []
+    # The same client id from another patient is a new request
+    assert client.post("/v1/me/requests", json=REQUEST).status_code == 201
+
+
+# ---------- Profile ----------
+
+
+def test_profile_change_bumps_the_version(client, db, sign_in, patient_user):
+    enrolled(client, db, sign_in, patient_user)
+
+    changed = client.patch("/v1/me/profile", json={"phone": "(617) 555-0199"})
+    same_again = client.patch("/v1/me/profile", json={"phone": "(617) 555-0199"})
+
+    assert changed.status_code == 200
+    assert changed.json() == {
+        "patient": {"first_name": "Test", "preferred_name": None, "phone": "(617) 555-0199", "email": None},
+        "version": 2,
+    }
+    # Nothing changed the second time
+    assert same_again.json()["version"] == 2
+    assert db.scalar(select(func.count(ProfileChange.id))) == 1
+
+
+def test_profile_only_takes_its_own_fields(client, db, sign_in, patient_user):
+    enrolled(client, db, sign_in, patient_user)
+
+    assert client.patch("/v1/me/profile", json={"full_name": "Someone Else"}).status_code == 422
+    assert client.patch("/v1/me/profile", json={"phone": None}).status_code == 422
+
+
+# ---------- Stop sharing ----------
+
+
+def test_stop_sharing_ends_monitoring(client, db, sign_in, patient_user):
+    patient = enrolled(client, db, sign_in, patient_user)
+    client.post("/v1/me/push-token", json={"push_token": "test-phone-token-123"})
+
+    stopped = client.post("/v1/me/stop-sharing", json={"reason": "patient_choice"})
+    after = client.get("/v1/me/care-plan")
+
+    assert stopped.status_code == 204
+    assert after.status_code == 403
+    assert after.json()["detail"] == "Monitoring for this account has ended."
+    db.refresh(patient.enrollment)
+    assert patient.enrollment.status == "ended"
+    assert patient.enrollment.end_reason == "patient_choice"
+    assert patient.enrollment.push_token is None
+
+
+# ---------- client_id on responses and doses ----------
+
+
+def test_same_response_sent_twice_is_stored_once(client, db, sign_in, patient_user):
+    enrolled(client, db, sign_in, patient_user)
+    answers = {**DAILY_ANSWERS, "client_id": "checkin-1"}
+
+    first = client.post("/v1/me/responses", json=answers)
+    again = client.post("/v1/me/responses", json=answers)
+
+    assert again.status_code == 201
+    assert again.json()["id"] == first.json()["id"]
+    assert db.scalar(select(func.count(QuestionnaireResponse.id))) == 1
+
+
+def test_same_dose_sent_twice_is_stored_once(client, db, sign_in, patient_user):
+    patient = enrolled(client, db, sign_in, patient_user)
+    medicine = add_medicine(db, patient)
+    dose = {"medicine_id": str(medicine.id), "taken_at": 1760900000, "client_id": f"dose:1:{medicine.id}:2026-10-19:08:00"}
+
+    client.post("/v1/me/doses", json={"doses": [dose]})
+    again = client.post("/v1/me/doses", json={"doses": [dose, dose]})
+
+    assert again.status_code == 201
+    assert again.json()["saved"] == 2
+    assert db.scalar(select(func.count(DoseEvent.id))) == 1
+
+
+# ---------- Readings and predictions ----------
+
+READINGS = [
+    {"client_id": "r1", "metric": "steps", "start": "2026-11-14T13:00:00Z", "end": "2026-11-14T13:15:00Z",
+     "value": 420, "unit": "count"},
+    {"client_id": "r2", "metric": "heart_rate", "start": "2026-11-14T13:00:00Z", "end": "2026-11-14T13:15:00Z",
+     "avg": 78, "min": 70, "max": 96, "count": 180, "unit": "bpm"},
+    {"client_id": "r3", "metric": "resting_heart_rate", "time": "2026-11-14T13:00:00Z", "value": 61, "unit": "bpm"},
+    {"client_id": "r4", "metric": "sleep_session", "start": "2026-11-14T03:40:00Z", "end": "2026-11-14T11:05:00Z",
+     "stages_min": {"deep": 62, "light": 210, "rem": 80, "awake": 25}, "wake_count": 4},
+    {"client_id": "r5", "metric": "blood_glucose", "time": "2026-11-14T13:05:00Z", "value": 182, "unit": "mg/dL",
+     "meal": "after_meal", "entry": "manual"},
+    {"client_id": "r6", "metric": "blood_pressure", "time": "2026-11-14T12:30:00Z", "systolic": 138,
+     "diastolic": 88, "unit": "mmHg"},
+    {"client_id": "r7", "metric": "weight", "time": "2026-11-14T12:30:00Z", "value": 82.5, "unit": "kg"},
+]
+
+
+def test_readings_saved_and_bad_ones_listed(client, db, sign_in, patient_user):
+    patient = enrolled(client, db, sign_in, patient_user)
+    batch = READINGS + [
+        {"client_id": "r8", "metric": "mood", "time": "2026-11-14T12:30:00Z", "value": 3},
+        {"client_id": "r9", "metric": "steps", "start": "2026-11-14T13:00:00Z", "value": 10},
+        {"client_id": "r10", "metric": "blood_pressure", "time": "2026-11-14T12:30:00Z", "systolic": 120},
+    ]
+
+    response = client.post("/v1/me/readings", json={"readings": batch})
+
+    assert response.status_code == 201
+    assert response.json() == {
+        "accepted": 7,
+        "rejected": [
+            {"index": 7, "client_id": "r8", "code": "UNKNOWN_METRIC"},
+            {"index": 8, "client_id": "r9", "code": "MISSING_FIELD"},
+            {"index": 9, "client_id": "r10", "code": "MISSING_FIELD"},
+        ],
+    }
+    glucose = db.scalar(select(Reading).where(Reading.metric == "blood_glucose"))
+    assert glucose.patient_id == patient.id
+    assert glucose.payload["meal"] == "after_meal"
+    assert glucose.time == datetime(2026, 11, 14, 13, 5, tzinfo=UTC)
+
+
+def test_same_readings_sent_twice_are_stored_once(client, db, sign_in, patient_user):
+    enrolled(client, db, sign_in, patient_user)
+
+    client.post("/v1/me/readings", json={"readings": READINGS})
+    again = client.post("/v1/me/readings", json={"readings": READINGS + [READINGS[0]]})
+
+    assert again.json()["accepted"] == 8
+    assert db.scalar(select(func.count(Reading.id))) == len(READINGS)
+
+
+def test_readings_kept_apart_per_patient(client, db, sign_in, patient_user, other_patient_user):
+    enrolled(client, db, sign_in, patient_user)
+    client.post("/v1/me/readings", json={"readings": READINGS})
+
+    enrolled(client, db, sign_in, other_patient_user)
+    client.post("/v1/me/readings", json={"readings": READINGS})
+
+    # The same client ids from another patient are their own readings
+    assert db.scalar(select(func.count(Reading.id))) == 2 * len(READINGS)
+
+
+def test_at_most_500_readings_per_call(client, db, sign_in, patient_user):
+    enrolled(client, db, sign_in, patient_user)
+
+    response = client.post("/v1/me/readings", json={"readings": [READINGS[2]] * 501})
+
+    assert response.status_code == 422
+
+
+PREDICTION = {
+    "client_id": "p1",
+    "model_id": "parkinsons-risk-demo-v1",
+    "pack_id": "parkinsons",
+    "made_at": "2026-11-20T18:15:00Z",
+    "inputs": [0.07, 0.06, 0.17, 0.12, 0.011, 0.014, 0.157],
+    "output": [0.11],
+    "nudged": False,
+    "latency_ms": 3,
+}
+
+
+def test_predictions_saved_once(client, db, sign_in, patient_user):
+    patient = enrolled(client, db, sign_in, patient_user)
+
+    first = client.post("/v1/me/predictions", json={"predictions": [PREDICTION]})
+    again = client.post("/v1/me/predictions", json={"predictions": [PREDICTION, {"client_id": "p2"}]})
+
+    assert first.status_code == 201
+    assert first.json() == {"accepted": 1, "rejected": []}
+    assert again.json()["rejected"] == [{"index": 1, "client_id": "p2", "code": "MISSING_FIELD"}]
+    saved = db.scalars(select(Prediction)).one()
+    assert saved.patient_id == patient.id
+    assert saved.output == [0.11]
+
+
+# ---------- Watch chunks ----------
+
+
+def watch_chunk(samples=600, start_ms=1761379200000, still=True):
+    # Lying still: 1 g straight down on z
+    xyz = []
+    for n in range(samples):
+        xyz += [0, 0, 4096] if still else [n % 50, -n % 30, 4096]
+    data = encode_chunk(start_ms, 100, 4096, xyz)
+    return {
+        "client_id": f"watch:{start_ms}:100:{samples}",
+        "start": "2026-10-25T08:00:00Z",
+        "end": "2026-10-25T08:00:06Z",
+        "start_ms": start_ms,
+        "rate_hz": 100,
+        "units": "g",
+        "counts_per_g": 4096,
+        "samples": samples,
+        "wrist": "most_affected",
+        "worn_minutes": 1,
+        "format": "CLA1+gzip",
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "data": base64.b64encode(data).decode(),
+    }
+
+
+def test_watch_chunk_saved_with_its_bytes(client, db, sign_in, patient_user):
+    patient = enrolled(client, db, sign_in, patient_user)
+    chunk = watch_chunk()
+
+    response = client.post("/v1/me/watch-chunks", json=chunk)
+
+    assert response.status_code == 201
+    assert response.json()["client_id"] == chunk["client_id"]
+    saved = db.get(WatchChunk, UUID(response.json()["id"]))
+    assert saved.patient_id == patient.id
+    assert saved.data == base64.b64decode(chunk["data"])
+    assert saved.mean_magnitude_g == pytest.approx(1.0)
+
+
+def test_same_watch_chunk_sent_twice_is_stored_once(client, db, sign_in, patient_user):
+    enrolled(client, db, sign_in, patient_user)
+    chunk = watch_chunk()
+
+    first = client.post("/v1/me/watch-chunks", json=chunk)
+    again = client.post("/v1/me/watch-chunks", json=chunk)
+
+    assert again.status_code == 201
+    assert again.json()["id"] == first.json()["id"]
+    assert db.scalar(select(func.count(WatchChunk.id))) == 1
+
+
+def test_watch_chunk_must_match_its_sha256_and_samples(client, db, sign_in, patient_user):
+    enrolled(client, db, sign_in, patient_user)
+    chunk = watch_chunk()
+
+    wrong_sha = client.post("/v1/me/watch-chunks", json={**chunk, "sha256": "0" * 64})
+    wrong_count = client.post("/v1/me/watch-chunks", json={**chunk, "samples": 601})
+    not_a_chunk = b"just some bytes"
+    not_cla1 = client.post("/v1/me/watch-chunks", json={
+        **chunk,
+        "sha256": hashlib.sha256(not_a_chunk).hexdigest(),
+        "data": base64.b64encode(not_a_chunk).decode(),
+    })
+
+    assert wrong_sha.status_code == 422
+    assert wrong_count.status_code == 422
+    assert not_cla1.status_code == 422
+
+
+def test_watch_chunks_only_for_parkinsons(client, db, sign_in, patient_user):
+    enrolled(client, db, sign_in, patient_user, conditions=["heart_failure"])
+
+    assert client.post("/v1/me/watch-chunks", json=watch_chunk()).status_code == 403
+
+
+# ---------- Phone model ----------
+
+
+@pytest.fixture
+def demo_models(tmp_path, monkeypatch):
+    """Two small stand-in model files, in place of the real models folder."""
+    from app import phone_models
+
+    for version in (1, 2):
+        (tmp_path / f"parkinsons-risk-demo-v{version}.tflite").write_bytes(b"TFL3 demo model " + bytes([version]))
+    monkeypatch.setattr(phone_models, "MODELS_DIR", tmp_path)
+    return tmp_path
+
+
+def test_parkinsons_patient_gets_the_demo_model(client, db, sign_in, patient_user, demo_models):
+    enrolled(client, db, sign_in, patient_user)
+
+    [model] = client.get("/v1/me/models").json()["models"]
+    file = client.get(model["file"])
+
+    assert model["model_id"] == "parkinsons-risk-demo-v1"
+    assert len(model["test_cases"]) == 2
+    assert file.status_code == 200
+    assert file.headers["x-model-sha256"] == model["sha256"] == hashlib.sha256(file.content).hexdigest()
+    assert model["size_bytes"] == len(file.content)
+
+
+def test_rollout_keeps_the_previous_model_downloadable(client, db, sign_in, patient_user, demo_models):
+    patient = enrolled(client, db, sign_in, patient_user)
+    patient.enrollment.model_id = "parkinsons-risk-demo-v2"
+    patient.enrollment.previous_model_id = "parkinsons-risk-demo-v1"
+    db.commit()
+
+    [model] = client.get("/v1/me/models").json()["models"]
+
+    assert model["model_id"] == "parkinsons-risk-demo-v2"
+    assert client.get("/v1/me/models/parkinsons-risk-demo-v1/file").status_code == 200
+    assert client.get("/v1/me/models/diabetes-spike-v1/file").status_code == 404
+
+
+def test_no_model_without_a_pack_that_has_one(client, db, sign_in, patient_user, demo_models):
+    enrolled(client, db, sign_in, patient_user, conditions=["heart_failure"])
+
+    assert client.get("/v1/me/models").json()["models"] == []
+    assert client.get("/v1/me/models/parkinsons-risk-demo-v1/file").status_code == 404
+
+
+def test_model_status_saved(client, db, sign_in, patient_user):
+    patient = enrolled(client, db, sign_in, patient_user)
+
+    response = client.post("/v1/me/models/status", json={
+        "model_id": "parkinsons-risk-demo-v2",
+        "status": "rejected",
+        "reason": "TEST_CASE_FAILED",
+        "previous_model_id": "parkinsons-risk-demo-v1",
+        "app_version": "1.0.0",
+        "at": "2026-11-20T14:02:00Z",
+    })
+
+    assert response.status_code == 204
+    saved = db.scalars(select(ModelStatus)).one()
+    assert saved.patient_id == patient.id
+    assert saved.reason == "TEST_CASE_FAILED"
