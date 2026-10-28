@@ -6,7 +6,7 @@ from uuid import UUID
 import pytest
 from sqlalchemy import func, select
 
-from app import auth
+from app import auth, phone_models
 from app.config import settings
 from app.enrollment import create_patient_with_code
 from app.firebase import NOT_SIGNED_IN
@@ -16,6 +16,7 @@ from app.models import (
     LabResult,
     Message,
     ModelStatus,
+    ModelVersion,
     PatientRequest,
     Prediction,
     Prescription,
@@ -733,6 +734,20 @@ def test_predictions_saved_once(client, db, sign_in, patient_user):
     assert saved.output == [0.11]
 
 
+def test_prediction_keeps_the_hour_it_scored(client, db, sign_in, patient_user):
+    enrolled(client, db, sign_in, patient_user)
+
+    client.post("/v1/me/predictions", json={"predictions": [
+        {**PREDICTION, "hour_start": "2026-11-20T17:00:00Z"},
+        {**PREDICTION, "client_id": "p2"},
+    ]})
+
+    saved = {p.client_id: p for p in db.scalars(select(Prediction))}
+    assert saved["p1"].hour_start == datetime(2026, 11, 20, 17, tzinfo=UTC)
+    assert saved["p2"].hour_start is None
+    assert {p.source for p in saved.values()} == {"phone"}
+
+
 # ---------- Watch chunks ----------
 
 
@@ -813,14 +828,21 @@ def test_watch_chunks_only_for_parkinsons(client, db, sign_in, patient_user):
 
 
 @pytest.fixture
-def demo_models(tmp_path, monkeypatch):
-    """Two small stand-in model files, in place of the real models folder."""
-    from app import phone_models
-
+def demo_models(tmp_path, monkeypatch, db):
+    """Two small stand-in model files, in place of the real models folder,
+    registered as scripts/seed_models.py does: v1 active, v2 a candidate."""
     for version in (1, 2):
         (tmp_path / f"parkinsons-risk-demo-v{version}.tflite").write_bytes(b"TFL3 demo model " + bytes([version]))
     monkeypatch.setattr(phone_models, "MODELS_DIR", tmp_path)
+    for entry, status, rollout_percent in phone_models.DEMO_MODELS:
+        phone_models.register_model(db, entry, status, rollout_percent)
     return tmp_path
+
+
+def set_rollout(db, model_id, status, rollout_percent):
+    model = db.get(ModelVersion, model_id)
+    model.status, model.rollout_percent = status, rollout_percent
+    db.commit()
 
 
 def test_parkinsons_patient_gets_the_demo_model(client, db, sign_in, patient_user, demo_models):
@@ -854,6 +876,63 @@ def test_no_model_without_a_pack_that_has_one(client, db, sign_in, patient_user,
 
     assert client.get("/v1/me/models").json()["models"] == []
     assert client.get("/v1/me/models/parkinsons-risk-demo-v1/file").status_code == 404
+
+
+def test_canary_patient_gets_it_and_can_go_back(client, db, sign_in, patient_user, demo_models):
+    enrolled(client, db, sign_in, patient_user)
+    set_rollout(db, "parkinsons-risk-demo-v2", "canary", 100)
+
+    [on_canary] = client.get("/v1/me/models").json()["models"]
+    active_file = client.get("/v1/me/models/parkinsons-risk-demo-v1/file")
+    set_rollout(db, "parkinsons-risk-demo-v2", "canary", 0)
+    [after_rollback] = client.get("/v1/me/models").json()["models"]
+
+    assert on_canary["model_id"] == "parkinsons-risk-demo-v2"
+    assert active_file.status_code == 200
+    assert after_rollback["model_id"] == "parkinsons-risk-demo-v1"
+
+
+def test_canary_share_is_the_same_patients_every_time():
+    patients = [UUID(int=n) for n in range(2000)]
+
+    def share(percent):
+        return {p for p in patients if phone_models.rollout_bucket(p, "parkinsons-risk-demo-v2") < percent}
+
+    assert share(10) == share(10)
+    assert share(10) <= share(20)
+    assert 0.07 < len(share(10)) / len(patients) < 0.13
+
+
+def test_retired_model_is_not_offered(client, db, sign_in, patient_user, demo_models):
+    enrolled(client, db, sign_in, patient_user)
+    set_rollout(db, "parkinsons-risk-demo-v1", "retired", 0)
+
+    assert client.get("/v1/me/models").json()["models"] == []
+    assert client.get("/v1/me/models/parkinsons-risk-demo-v1/file").status_code == 404
+
+    set_rollout(db, "parkinsons-risk-demo-v2", "active", 100)
+    [model] = client.get("/v1/me/models").json()["models"]
+    assert model["model_id"] == "parkinsons-risk-demo-v2"
+
+
+def test_registering_a_model_again_keeps_its_rollout(db, demo_models):
+    set_rollout(db, "parkinsons-risk-demo-v2", "canary", 10)
+
+    for entry, status, rollout_percent in phone_models.DEMO_MODELS:
+        phone_models.register_model(db, entry, status, rollout_percent)
+
+    db.expire_all()
+    v2 = db.get(ModelVersion, "parkinsons-risk-demo-v2")
+    assert db.scalar(select(func.count()).select_from(ModelVersion)) == 2
+    assert (v2.status, v2.rollout_percent) == ("canary", 10)
+
+
+def test_model_without_a_file_is_not_registered(db, tmp_path, monkeypatch):
+    monkeypatch.setattr(phone_models, "MODELS_DIR", tmp_path)
+    entry, status, rollout_percent = phone_models.DEMO_MODELS[0]
+
+    assert phone_models.register_model(db, entry, status, rollout_percent) is None
+    assert db.get(ModelVersion, entry["model_id"]) is None
 
 
 def test_model_status_saved(client, db, sign_in, patient_user):

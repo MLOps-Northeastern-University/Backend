@@ -18,6 +18,7 @@ from app.models import (
     LabResult,
     Message,
     ModelStatus,
+    ModelVersion,
     PatientRequest,
     Prediction,
     Prescription,
@@ -29,7 +30,7 @@ from app.models import (
     utc_now,
 )
 from app.packs import check_answers, load_pack
-from app.phone_models import assigned_model_id, model_entry, model_file
+from app.phone_models import assigned_model, downloadable_model_ids, model_entry, model_file
 from app.patient_data import (
     appointments_for,
     care_plan_settings,
@@ -593,7 +594,10 @@ def check_prediction(item: dict) -> tuple[str | None, dict]:
     model_id = item.get("model_id")
     if not isinstance(model_id, str) or not model_id or len(model_id) > 100:
         return "MISSING_FIELD", {}
-    return None, {"made_at": parse_time(item.get("made_at"))}
+    return None, {
+        "made_at": parse_time(item.get("made_at")),
+        "hour_start": parse_time(item.get("hour_start")),
+    }
 
 
 @router.post(
@@ -701,11 +705,10 @@ def upload_watch_chunk(
 
 
 @router.get("/me/models", response_model=ModelList, responses=PATIENT_ERRORS)
-def get_models(enrollment: Enrollment = Depends(current_enrollment)):
+def get_models(enrollment: Enrollment = Depends(current_enrollment), db: Session = Depends(get_db)):
     """The model this patient's phone should run, with its file's sha256 and
     test cases the phone checks before using it. Empty when there is none."""
-    model_id = assigned_model_id(enrollment)
-    entry = model_entry(model_id) if model_id else None
+    entry = model_entry(assigned_model(db, enrollment))
     return ModelList(models=[entry] if entry else [])
 
 
@@ -718,11 +721,15 @@ def get_models(enrollment: Enrollment = Depends(current_enrollment)):
         404: {"description": "Not a model for this patient"},
     },
 )
-def get_model_file(model_id: str, enrollment: Enrollment = Depends(current_enrollment)):
+def get_model_file(
+    model_id: str,
+    enrollment: Enrollment = Depends(current_enrollment),
+    db: Session = Depends(get_db),
+):
     """The model file, with its sha256 in the X-Model-SHA256 header. The
-    current model and the one before it can be downloaded."""
-    allowed = {assigned_model_id(enrollment), enrollment.previous_model_id} - {None}
-    path = model_file(model_id) if model_id in allowed else None
+    current model, the one before it, and the pack's active model can be downloaded."""
+    allowed = downloadable_model_ids(db, enrollment)
+    path = model_file(db.get(ModelVersion, model_id)) if model_id in allowed else None
     if path is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No such model for this patient.")
     data = path.read_bytes()

@@ -6,7 +6,7 @@ import pytest
 from sqlalchemy import select
 
 from app.main import app
-from app.models import LabResult, Message, Patient, Prescription
+from app.models import LabResult, Message, ModelVersion, Patient, Prescription
 from app.routers import dev_tools
 
 if not any(getattr(route, "path", "").startswith("/dev") for route in app.routes):
@@ -113,3 +113,23 @@ def test_end_monitoring_form(client, db, sign_in, patient_user, made):
 
     assert client.get("/v1/me/care-plan").status_code == 403
     assert "ended" in client.get("/dev").text
+
+
+def test_model_form_picks_from_the_registry(client, db, made):
+    patient, _ = made
+    db.add(ModelVersion(
+        model_id="parkinsons-risk-demo-v2", family="parkinsons-risk", version=2, pack_id="parkinsons",
+        feature_spec_version=3, inputs=[], output={}, test_cases=[],
+        tflite_path="parkinsons-risk-demo-v2.tflite", sha256="0" * 64, size_bytes=1,
+    ))
+    db.commit()
+    form = {"patient_id": str(patient.id)}
+
+    unknown = client.post("/dev/model", data={**form, "model_id": "no-such-model"}, follow_redirects=False)
+    chosen = client.post("/dev/model", data={**form, "model_id": "parkinsons-risk-demo-v2"}, follow_redirects=False)
+
+    assert note(unknown) == "No such model."
+    assert note(chosen) == "Model set to parkinsons-risk-demo-v2."
+    db.refresh(patient.enrollment)
+    assert patient.enrollment.model_id == "parkinsons-risk-demo-v2"
+    assert "parkinsons-risk-demo-v2 (candidate) (file missing)" in client.get(f"/dev?p={patient.id}").text

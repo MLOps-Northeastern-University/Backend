@@ -1,15 +1,20 @@
 """The models the phone runs on itself, and which one each patient gets.
 
-The model files are not in git (the data file check blocks .tflite). Copy the
-app's demo models into the models folder to serve them:
+The registry is the model_versions table; scripts/seed_models.py adds the demo
+models to it. The model files are not in git (the data file check blocks
+.tflite). Copy the app's demo models into the models folder to serve them:
 AndroidApp/app/src/main/assets/demo/models/parkinsons-risk-demo-v*.tflite.
 A model whose file is missing is simply not offered.
 """
 import hashlib
-from functools import lru_cache
 from pathlib import Path
+from uuid import UUID
 
-from app.models import Enrollment
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.models import Enrollment, ModelVersion
+from app.packs import load_pack
 
 # The models folder sits next to the app folder
 MODELS_DIR = Path(__file__).resolve().parent.parent / "models"
@@ -36,38 +41,110 @@ def parkinsons_demo(version: int, expected: tuple[float, float]) -> dict:
     }
 
 
-CATALOG = {
-    entry["model_id"]: entry
-    for entry in (parkinsons_demo(1, (0.9896, 0.1142)), parkinsons_demo(2, (0.9883, 0.1031)))
-}
-DEFAULT_MODEL = {"parkinsons": "parkinsons-risk-demo-v1"}
+# What scripts/seed_models.py registers: v1 for every patient, v2 ready for a canary
+DEMO_MODELS = [
+    (parkinsons_demo(1, (0.9896, 0.1142)), "active", 100),
+    (parkinsons_demo(2, (0.9883, 0.1031)), "candidate", 0),
+]
 
 
-def model_file(model_id: str) -> Path | None:
-    path = MODELS_DIR / f"{model_id}.tflite"
-    return path if model_id in CATALOG and path.is_file() else None
-
-
-@lru_cache
-def file_facts(path: Path, modified: float) -> tuple[int, str]:
-    data = path.read_bytes()
-    return len(data), hashlib.sha256(data).hexdigest()
-
-
-def model_entry(model_id: str) -> dict | None:
-    """The model as GET /v1/me/models lists it, or None when its file isn't here."""
-    path = model_file(model_id)
-    if path is None:
+def register_model(db: Session, entry: dict, status: str = "candidate", rollout_percent: int = 0) -> ModelVersion | None:
+    """Add a model from the models folder to the registry, with its file's size and
+    sha256. None when the file isn't there. A model already registered is left as it is."""
+    existing = db.get(ModelVersion, entry["model_id"])
+    if existing is not None:
+        return existing
+    path = MODELS_DIR / f"{entry['model_id']}.tflite"
+    if not path.is_file():
         return None
-    size, sha = file_facts(path, path.stat().st_mtime)
-    return {**CATALOG[model_id], "file": f"/v1/me/models/{model_id}/file", "sha256": sha, "size_bytes": size}
+    data = path.read_bytes()
+    model = ModelVersion(
+        **entry,
+        tflite_path=path.name,
+        sha256=hashlib.sha256(data).hexdigest(),
+        size_bytes=len(data),
+        status=status,
+        rollout_percent=rollout_percent,
+    )
+    db.add(model)
+    db.commit()
+    return model
 
 
-def assigned_model_id(enrollment: Enrollment) -> str | None:
-    """The model this patient gets: the one set from /dev, else their pack's default."""
+def model_file(model: ModelVersion | None) -> Path | None:
+    """The model's file in the models folder, or None when it isn't there."""
+    if model is None:
+        return None
+    path = MODELS_DIR / Path(model.tflite_path).name
+    return path if path.is_file() else None
+
+
+def model_entry(model: ModelVersion | None) -> dict | None:
+    """The model as GET /v1/me/models lists it, or None when its file isn't here."""
+    if model_file(model) is None:
+        return None
+    return {
+        "pack_id": model.pack_id,
+        "family": model.family,
+        "model_id": model.model_id,
+        "version": model.version,
+        "feature_spec_version": model.feature_spec_version,
+        "min_app_version": model.min_app_version,
+        "inputs": model.inputs,
+        "output": model.output,
+        "test_cases": model.test_cases,
+        "file": f"/v1/me/models/{model.model_id}/file",
+        "sha256": model.sha256,
+        "size_bytes": model.size_bytes,
+    }
+
+
+def rollout_bucket(patient_id: UUID, model_id: str) -> int:
+    """A number from 0 to 99 for this patient and model, the same every time.
+    Patients under a canary's rollout_percent get it, so raising the percent
+    keeps the patients who already have it. Each model splits patients afresh."""
+    digest = hashlib.sha256(f"{model_id}:{patient_id}".encode()).digest()
+    return int.from_bytes(digest[:8], "big") % 100
+
+
+def family_rollout(db: Session, family: str) -> tuple[ModelVersion | None, ModelVersion | None]:
+    """The family's newest canary and newest active model."""
+    models = db.scalars(
+        select(ModelVersion)
+        .where(ModelVersion.family == family, ModelVersion.status.in_(("canary", "active")))
+        .order_by(ModelVersion.version.desc())
+    ).all()
+    canary = next((m for m in models if m.status == "canary"), None)
+    active = next((m for m in models if m.status == "active"), None)
+    return canary, active
+
+
+def pack_families(enrollment: Enrollment) -> list[str]:
+    """The model families the patient's condition packs name, like "parkinsons-risk"."""
+    families = (load_pack(condition).get("model") for condition in enrollment.patient.conditions)
+    return [family for family in families if family]
+
+
+def assigned_model(db: Session, enrollment: Enrollment) -> ModelVersion | None:
+    """The model this patient gets: the one set from /dev, else their pack's
+    canary if they are in its share, else the pack's active model."""
     if enrollment.model_id is not None:
-        return enrollment.model_id or None  # "" means no model
-    for condition in enrollment.patient.conditions:
-        if condition in DEFAULT_MODEL:
-            return DEFAULT_MODEL[condition]
+        return db.get(ModelVersion, enrollment.model_id) if enrollment.model_id else None  # "" means no model
+    for family in pack_families(enrollment):
+        canary, active = family_rollout(db, family)
+        if canary and rollout_bucket(enrollment.patient_id, canary.model_id) < canary.rollout_percent:
+            return canary
+        if active:
+            return active
     return None
+
+
+def downloadable_model_ids(db: Session, enrollment: Enrollment) -> set[str]:
+    """The models this patient's phone may download: the one it should run, the
+    one before it, and each pack's active model, so a phone on a canary can go back."""
+    current = assigned_model(db, enrollment)
+    ids = {current.model_id if current else None, enrollment.previous_model_id}
+    for family in pack_families(enrollment):
+        _, active = family_rollout(db, family)
+        ids.add(active.model_id if active else None)
+    return ids - {None}

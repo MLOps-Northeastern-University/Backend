@@ -73,6 +73,7 @@ Two switches let the real app talk to the API on your laptop before the team's F
 docker compose up -d db
 cp .env.example .env            # then set DEV_AUTH=true and DEV_TOOLS=true
 python -m scripts.reset_db      # after every model change: there are no migrations
+python -m scripts.seed_models   # after reset_db: registers the demo phone models
 uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 adb reverse tcp:8000 tcp:8000   # the phone's 127.0.0.1:8000 is now the laptop's
 ```
@@ -107,7 +108,16 @@ Each call in the API's terminal: enroll, the care plan, readings, messages, requ
 
 ![The API's terminal while the phone syncs](docs/screenshots/backend-terminal.jpg)
 
-**Phone models:** `.tflite` files are kept out of git. To serve the demo model, copy `AndroidApp/app/src/main/assets/demo/models/parkinsons-risk-demo-v*.tflite` into a `models/` folder here. Without them the app is told there is no model.
+**Phone models:** `.tflite` files are kept out of git. To serve the demo model, copy `AndroidApp/app/src/main/assets/demo/models/parkinsons-risk-demo-v*.tflite` into a `models/` folder here, then run `python -m scripts.seed_models`. That adds them to the model registry (the `model_versions` table) with v1 `active` for every patient and v2 a `candidate`. Without them the app is told there is no model.
+
+A canary gives a new version to a share of the patients whose pack names its family (`"model": "parkinsons-risk"`); the rest keep the `active` one, and can still download it to go back. For now, start or stop one in the database:
+
+```sql
+UPDATE model_versions SET status = 'canary', rollout_percent = 10 WHERE model_id = 'parkinsons-risk-demo-v2';
+UPDATE model_versions SET rollout_percent = 0 WHERE model_id = 'parkinsons-risk-demo-v2';  -- roll back
+```
+
+A model set for one patient on `/dev` overrides the rollout for that patient.
 
 ## Configuration
 

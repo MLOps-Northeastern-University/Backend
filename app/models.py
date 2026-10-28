@@ -295,7 +295,8 @@ class Reading(Base):
 
 
 class Prediction(Base):
-    """One result of the model running on the phone, with what it was given."""
+    """One result of the model, with what it was given: from the phone, or from
+    the server running the same model again to check the phone."""
 
     __tablename__ = "predictions"
     __table_args__ = (UniqueConstraint("patient_id", "client_id"),)
@@ -307,6 +308,11 @@ class Prediction(Base):
     model_id: Mapped[str] = mapped_column(String(100))
     pack_id: Mapped[str | None] = mapped_column(String(40))
     made_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # The hour the model scored, to match it with that hour's check-in and wrist
+    # features. Empty when the phone doesn't send it.
+    hour_start: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # phone, or server for the server's own run of the same model
+    source: Mapped[str] = mapped_column(String(10), default="phone")
     output: Mapped[list | None] = mapped_column(JSON)
     payload: Mapped[dict] = mapped_column(JSON)
 
@@ -360,3 +366,49 @@ class ModelStatus(Base):
     at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+# ---------- Model and monitoring ----------
+
+
+class ModelVersion(Base):
+    """One model the phones can run, and how far it is rolled out. Training runs
+    and offline accuracy stay in MLflow; this is what the API needs to serve it."""
+
+    __tablename__ = "model_versions"
+    __table_args__ = (UniqueConstraint("family", "version"),)
+
+    # Like "parkinsons-risk-demo-v2". Predictions and model statuses use the same id.
+    model_id: Mapped[str] = mapped_column(String(100), primary_key=True)
+    # The versions of one model, named by the condition pack ("model": "parkinsons-risk")
+    family: Mapped[str] = mapped_column(String(60))
+    version: Mapped[int] = mapped_column()
+    pack_id: Mapped[str] = mapped_column(String(40))
+
+    # Which feature recipe the inputs need (the app's HourFeatures, MLModel's features.py)
+    feature_spec_version: Mapped[int] = mapped_column()
+    min_app_version: Mapped[str | None] = mapped_column(String(30))
+    # ["move_mean", ...], {"name": "off_risk", "nudge_above": 0.8}, and inputs with
+    # known answers that the phone checks before using the model
+    inputs: Mapped[list[str]] = mapped_column(JSON)
+    output: Mapped[dict] = mapped_column(JSON)
+    test_cases: Mapped[list[dict]] = mapped_column(JSON)
+
+    # The file in the models folder for now, a Cloud Storage path later
+    tflite_path: Mapped[str] = mapped_column(String(500))
+    sha256: Mapped[str] = mapped_column(String(64))
+    size_bytes: Mapped[int] = mapped_column(BigInteger)
+
+    # candidate: registered, no phone gets it
+    # canary:    rollout_percent of the family's patients get it
+    # active:    everyone else gets it
+    # retired:   no phone gets it any more
+    status: Mapped[str] = mapped_column(String(20), default="candidate")
+    rollout_percent: Mapped[int] = mapped_column(default=0)
+
+    # The registered model's version in MLflow, where its training run is
+    mlflow_model_version: Mapped[str | None] = mapped_column(String(20))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    # Firebase ID of the staff member who changed the rollout
+    rolled_out_by: Mapped[str | None] = mapped_column(String(128))
+    rolled_out_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

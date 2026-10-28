@@ -28,6 +28,7 @@ from app.models import (
     LabResult,
     Message,
     ModelStatus,
+    ModelVersion,
     Patient,
     PatientRequest,
     Prediction,
@@ -49,7 +50,7 @@ from app.patient_data import (
     parse_public_id,
     public_id,
 )
-from app.phone_models import CATALOG, assigned_model_id, model_file
+from app.phone_models import assigned_model, model_file
 from app.schemas import CreatePatientRequest, Medicine
 
 router = APIRouter(prefix="/dev", tags=["Dev tools"], include_in_schema=False)
@@ -350,11 +351,12 @@ async def choose_model(request: Request, db: Session = Depends(get_db)):
     patient = find_patient(db, form)
     enrollment = patient.enrollment
     chosen = text(form, "model_id") or ""
-    if chosen and chosen not in CATALOG:
+    if chosen and db.get(ModelVersion, chosen) is None:
         return back(patient.id, "No such model.")
-    current = assigned_model_id(enrollment)
-    if chosen != (current or ""):
-        enrollment.previous_model_id = current
+    current = assigned_model(db, enrollment)
+    current_id = current.model_id if current else None
+    if chosen != (current_id or ""):
+        enrollment.previous_model_id = current_id
         enrollment.model_id = chosen
         db.commit()
     return back(patient.id, f"Model set to {chosen or 'none'}.")
@@ -632,16 +634,20 @@ def to_phone_forms(db: Session, patient: Patient) -> str:
         if watch else '<div class="card"><h4>Watch settings</h4><p class="muted">Parkinson\'s patients only.</p></div>'
     )
 
-    current_model = assigned_model_id(enrollment)
+    current = assigned_model(db, enrollment)
+    current_model = current.model_id if current else None
+    registered = db.scalars(select(ModelVersion).order_by(ModelVersion.family, ModelVersion.version)).all()
     model_options = '<option value="">none</option>' + "".join(
-        f'<option value="{m}"{" selected" if m == current_model else ""}>{m}'
-        f'{"" if model_file(m) else " (file missing)"}</option>'
-        for m in CATALOG
+        f'<option value="{e(m.model_id)}"{" selected" if m.model_id == current_model else ""}>'
+        f'{e(m.model_id)} ({e(m.status)}){"" if model_file(m) else " (file missing)"}</option>'
+        for m in registered
     )
-    missing_note = (
-        " (its file isn't in the models folder, so the phone gets none)"
-        if current_model and model_file(current_model) is None else ""
-    )
+    if not registered:
+        missing_note = " (no models registered: run python -m scripts.seed_models)"
+    elif current and model_file(current) is None:
+        missing_note = " (its file isn't in the models folder, so the phone gets none)"
+    else:
+        missing_note = ""
 
     return f"""
     <div class="grid">
