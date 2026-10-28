@@ -412,3 +412,25 @@ class ModelVersion(Base):
     # Firebase ID of the staff member who changed the rollout
     rolled_out_by: Mapped[str | None] = mapped_column(String(128))
     rolled_out_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class Alert(Base):
+    """Something the care team must act on, open until someone reviews it. For
+    now a pack's safety rule set off by a check-in, like FALL_REPORTED."""
+
+    __tablename__ = "alerts"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    patient_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("patients.id"), index=True)
+
+    # safety_rule for now; later a risk tier that rose, or watch data that stopped
+    kind: Mapped[str] = mapped_column(String(30))
+    # The pack rule that fired, like FALL_REPORTED
+    rule_id: Mapped[str | None] = mapped_column(String(60))
+    reason: Mapped[str] = mapped_column(String(500))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+    # open or reviewed, with the Firebase ID of the staff member who reviewed it
+    status: Mapped[str] = mapped_column(String(20), default="open")
+    reviewed_by: Mapped[str | None] = mapped_column(String(128))
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

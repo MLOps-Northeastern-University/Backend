@@ -10,7 +10,9 @@ from app import auth, phone_models
 from app.config import settings
 from app.enrollment import create_patient_with_code
 from app.firebase import NOT_SIGNED_IN
+from app.packs import fired_rules
 from app.models import (
+    Alert,
     Appointment,
     DoseEvent,
     LabResult,
@@ -260,6 +262,56 @@ def test_responses_for_other_condition_rejected(client, db, sign_in, patient_use
     response = client.post("/v1/me/responses", json={**DAILY_ANSWERS, "condition": "hypertension"})
 
     assert response.status_code == 422
+
+
+FALL = {**DAILY_ANSWERS, "answers": {"tremor": 2, "fall": True}}
+
+
+def test_fall_in_a_check_in_opens_an_alert(client, db, sign_in, patient_user):
+    patient = enrolled_parkinsons_patient(client, db, sign_in, patient_user)
+
+    response = client.post("/v1/me/responses", json=FALL)
+
+    assert response.status_code == 201
+    alert = db.scalars(select(Alert)).one()
+    assert alert.patient_id == patient.id
+    assert (alert.kind, alert.rule_id, alert.status) == ("safety_rule", "FALL_REPORTED", "open")
+    assert alert.reason == "Check-in: fall == yes"
+
+
+def test_check_in_without_a_fall_opens_no_alert(client, db, sign_in, patient_user):
+    enrolled_parkinsons_patient(client, db, sign_in, patient_user)
+
+    client.post("/v1/me/responses", json=DAILY_ANSWERS)
+    client.post("/v1/me/responses", json={**DAILY_ANSWERS, "answers": {"tremor": 3}})
+
+    assert db.scalars(select(Alert)).all() == []
+
+
+def test_check_in_sent_twice_opens_one_alert(client, db, sign_in, patient_user):
+    enrolled_parkinsons_patient(client, db, sign_in, patient_user)
+
+    client.post("/v1/me/responses", json={**FALL, "client_id": "checkin-1"})
+    client.post("/v1/me/responses", json={**FALL, "client_id": "checkin-1"})
+
+    assert db.scalar(select(func.count()).select_from(Alert)) == 1
+
+
+@pytest.mark.parametrize("when, answers, fires", [
+    ("fall == yes", {"fall": True}, True),
+    ("fall == yes", {"fall": False}, False),
+    ("fall == yes", {}, False),  # skipped
+    ("answers.fall == yes", {"fall": True}, True),
+    ("tremor >= 2", {"tremor": 3}, True),
+    ("tremor >= 2", {"tremor": 1}, False),
+    ("tremor == yes", {"tremor": 1}, False),  # a number against yes
+    ("glucose_mg_dl > 300", {"fall": True}, False),  # a reading, not an answer
+    ("fall == yes and tremor > 2", {"fall": True, "tremor": 3}, False),  # the phone reads "and"; here it never fires
+])
+def test_safety_rules_on_check_in_answers(when, answers, fires):
+    pack = {"safety_rules": [{"id": "RULE", "when": when}]}
+
+    assert bool(fired_rules(pack, answers)) is fires
 
 
 def add_medicine(db, patient, name="Levodopa/Carbidopa"):

@@ -22,6 +22,7 @@ from app.db import get_db
 from app.enrollment import create_patient_with_code
 from app.medicines import current_medicines, replace_prescription
 from app.models import (
+    Alert,
     Appointment,
     DoseEvent,
     Enrollment,
@@ -499,6 +500,10 @@ def page(p: str | None = None, note: str | None = None, db: Session = Depends(ge
             [e(when(r.received_at)), e(r.condition), short_json(r.answers), e(when(r.answered_at))]
             for r in newest(db, QuestionnaireResponse, sid)
         ]
+        alerts = [
+            [e(when(a.created_at)), e(a.kind), e(a.rule_id or ""), e(a.reason), e(a.status)]
+            for a in newest(db, Alert, sid, Alert.created_at)
+        ]
         doses = [
             [e(when(d.received_at)), e(medicine_names.get(d.medicine_id, d.medicine_id)), e(when(d.taken_at))]
             for d in newest(db, DoseEvent, sid)
@@ -536,6 +541,7 @@ def page(p: str | None = None, note: str | None = None, db: Session = Depends(ge
         from_phone = "".join([
             table("Readings", ["Received", "Metric", "Time", "Value", "Entry"], readings),
             table("Check-in responses", ["Received", "Condition", "Answers", "Answered"], responses),
+            table("Alerts for the care team", ["Raised", "Kind", "Rule", "Reason", "Status"], alerts),
             table("Doses", ["Received", "Medicine", "Taken at"], doses),
             table("Predictions", ["Received", "Model", "Output", "Made at", "Nudged"], predictions),
             table(f"Watch chunks ({chunk_count} in all)",

@@ -13,6 +13,7 @@ from app.config import settings
 from app.db import get_db
 from app.medicines import prescribed_medicines
 from app.models import (
+    Alert,
     DoseEvent,
     Enrollment,
     LabResult,
@@ -29,7 +30,7 @@ from app.models import (
     WatchChunk,
     utc_now,
 )
-from app.packs import check_answers, load_pack
+from app.packs import check_answers, fired_rules, load_pack
 from app.phone_models import assigned_model, downloadable_model_ids, model_entry, model_file
 from app.patient_data import (
     appointments_for,
@@ -232,7 +233,8 @@ def upload_responses(
     enrollment: Enrollment = Depends(current_enrollment),
     db: Session = Depends(get_db),
 ):
-    """Save the patient's answers to one condition's daily questions."""
+    """Save the patient's answers to one condition's daily questions. Answers that
+    set off one of the pack's safety rules (a fall) open an alert for the care team."""
     if body.condition not in enrollment.patient.conditions:
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_CONTENT, "This patient isn't monitored for that condition."
@@ -263,6 +265,13 @@ def upload_responses(
         answered_at=body.answered_at,
     )
     db.add(response)
+    for rule in fired_rules(pack, body.answers):
+        db.add(Alert(
+            patient_id=enrollment.patient_id,
+            kind="safety_rule",
+            rule_id=rule.get("id"),
+            reason=f"Check-in: {rule['when']}",
+        ))
     db.commit()
     return ResponseSaved(id=response.id, condition=response.condition, pack_version=response.pack_version)
 

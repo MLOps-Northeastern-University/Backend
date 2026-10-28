@@ -115,6 +115,19 @@ def test_end_monitoring_form(client, db, sign_in, patient_user, made):
     assert "ended" in client.get("/dev").text
 
 
+def test_page_shows_alerts_from_check_ins(client, sign_in, patient_user, made):
+    patient, code = made
+    sign_in(patient_user)
+    client.post("/v1/enroll", json={"code": code})
+    client.post("/v1/me/responses", json={"condition": "parkinsons", "answered_at": 1760900000,
+                                          "answers": {"fall": True}})
+
+    page = client.get(f"/dev?p={patient.id}").text
+
+    assert "Alerts for the care team" in page
+    assert "FALL_REPORTED" in page
+
+
 def test_model_form_picks_from_the_registry(client, db, made):
     patient, _ = made
     db.add(ModelVersion(

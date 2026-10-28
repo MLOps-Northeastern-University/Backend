@@ -1,9 +1,18 @@
 import json
+import operator
+import re
 from functools import lru_cache
 from pathlib import Path
 
 # The packs folder sits next to the app folder
 PACKS_DIR = Path(__file__).resolve().parent.parent / "packs"
+
+# One comparison, like "fall == yes" or "glucose_mg_dl > 300": every pack rule so
+# far. The phone's SafetyRuleEvaluator also reads "and", "or" and "not".
+RULE = re.compile(r"^\s*([A-Za-z_][\w.]*)\s*(==|!=|>=|<=|>|<)\s*(\S+)\s*$")
+COMPARE = {"==": operator.eq, "!=": operator.ne, ">": operator.gt, ">=": operator.ge, "<": operator.lt, "<=": operator.le}
+# yes and no are true and false, as the packs write them
+WORDS = {"yes": True, "no": False, "true": True, "false": False}
 
 
 @lru_cache
@@ -32,3 +41,40 @@ def check_answers(pack: dict, answers: dict) -> str | None:
             return f"{question_id} needs a number from 0 to 3"
 
     return None
+
+
+def rule_value(text: str):
+    """The value on the right of a rule: true or false, a quoted text, or a number. None otherwise."""
+    if text.lower() in WORDS:
+        return WORDS[text.lower()]
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in "'\"":
+        return text[1:-1]
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def fired_rules(pack: dict, answers: dict) -> list[dict]:
+    """The pack's safety rules these check-in answers set off, like FALL_REPORTED.
+
+    As on the phone, a rule about something that isn't answered (a reading such
+    as glucose, or a skipped question) never fires, nor does one that doesn't parse.
+    """
+    fired = []
+    for rule in pack.get("safety_rules", []):
+        match = RULE.match(rule.get("when") or "")
+        if not match:
+            continue
+        name, op, text = match.groups()
+        answer = answers.get(name.removeprefix("answers."))
+        value = rule_value(text)
+        # True and False count as numbers in Python, so only compare like with like
+        if answer is None or value is None or isinstance(answer, bool) != isinstance(value, bool):
+            continue
+        try:
+            if COMPARE[op](answer, value):
+                fired.append(rule)
+        except TypeError:  # text against a number
+            continue
+    return fired
