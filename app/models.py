@@ -371,6 +371,47 @@ class ModelStatus(Base):
 # ---------- Model and monitoring ----------
 
 
+class WristHour(Base):
+    """One clock hour of one patient's wrist movement: the model's 7 inputs,
+    worked out from all of that hour's watch chunks with MLModel's feature maths
+    (app/wrist_features.py). The same unit and features as the COPS training
+    table. Worked out again each time a chunk for the hour arrives."""
+
+    __tablename__ = "wrist_hours"
+    __table_args__ = (UniqueConstraint("patient_id", "hour_start"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    patient_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("patients.id"), index=True)
+    hour_start: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    # As the watch settings name it, like most_affected
+    wrist: Mapped[str] = mapped_column(String(20))
+
+    chunk_count: Mapped[int] = mapped_column()
+    # Seconds of 100 Hz samples in the hour, and how many of them were not in a
+    # long still stretch (the watch off the wrist, see wrist_nonwear_minutes)
+    valid_seconds: Mapped[int] = mapped_column()
+    worn_seconds: Mapped[int] = mapped_column()
+    # Worn for at least half of valid_seconds. Empty with no samples to judge
+    worn: Mapped[bool | None] = mapped_column()
+    # Breaks between samples over 0.05 s, and samples past 8 g (MLModel's n_gaps, n_clipped)
+    n_gaps: Mapped[int] = mapped_column()
+    n_clipped: Mapped[int] = mapped_column()
+    # ok, insufficient_data (under 60 s of samples) or unsupported_rate (no 100 Hz chunks)
+    status: Mapped[str] = mapped_column(String(20))
+
+    # The model's inputs. Empty unless status is ok
+    move_mean: Mapped[float | None] = mapped_column(Float)
+    move_std: Mapped[float | None] = mapped_column(Float)
+    move_p95: Mapped[float | None] = mapped_column(Float)
+    still_fraction: Mapped[float | None] = mapped_column(Float)
+    tremor_mean: Mapped[float | None] = mapped_column(Float)
+    tremor_p95: Mapped[float | None] = mapped_column(Float)
+    tremor_ratio: Mapped[float | None] = mapped_column(Float)
+    feature_spec_version: Mapped[int] = mapped_column()
+
+    computed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
 class ModelVersion(Base):
     """One model the phones can run, and how far it is rolled out. Training runs
     and offline accuracy stay in MLflow; this is what the API needs to serve it."""

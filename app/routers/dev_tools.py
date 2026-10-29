@@ -39,6 +39,7 @@ from app.models import (
     Reading,
     Recording,
     WatchChunk,
+    WristHour,
     as_utc,
     utc_now,
 )
@@ -520,6 +521,13 @@ def page(p: str | None = None, note: str | None = None, db: Session = Depends(ge
             for c in newest(db, WatchChunk, sid)
         ]
         chunk_count = db.scalar(select(func.count(WatchChunk.id)).where(WatchChunk.patient_id == sid))
+        wrist_hours = [
+            [e(when(h.hour_start)), e(h.chunk_count), e(h.valid_seconds), e(h.worn_seconds),
+             e({True: "yes", False: "no"}.get(h.worn, "")), e(h.status)]
+            + [e(f"{value:.4f}" if value is not None else "")
+               for value in (h.move_mean, h.still_fraction, h.tremor_mean, h.tremor_ratio)]
+            for h in newest(db, WristHour, sid, WristHour.hour_start)
+        ]
         requests = [
             [e(when(r.created_at)), e(public_id("req", r.id)), e(r.type), e(r.reason), e(r.status), e(r.note or "")]
             for r in newest(db, PatientRequest, sid, PatientRequest.created_at)
@@ -546,6 +554,9 @@ def page(p: str | None = None, note: str | None = None, db: Session = Depends(ge
             table("Predictions", ["Received", "Model", "Output", "Made at", "Nudged"], predictions),
             table(f"Watch chunks ({chunk_count} in all)",
                   ["Received", "Start", "Samples", "Worn min", "KB", "Mean |a| (g)"], chunks),
+            table("Wrist hours (worked out from the chunks)",
+                  ["Hour", "Chunks", "Valid s", "Worn s", "Worn", "Status", "Move mean", "Still", "Tremor mean",
+                   "Tremor ratio"], wrist_hours),
             table("Requests", ["Received", "Id", "Type", "Reason", "Status", "Note"], requests),
             table("Profile changes", ["Received", "Changes", "Version"], profile),
             table("Model status", ["Received", "Model", "Status", "Reason", "Previous", "App"], statuses),

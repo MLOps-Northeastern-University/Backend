@@ -3,6 +3,7 @@ import hashlib
 from datetime import UTC, date, datetime, timedelta
 from uuid import UUID
 
+import numpy as np
 import pytest
 from sqlalchemy import func, select
 
@@ -27,8 +28,11 @@ from app.models import (
     Reading,
     Recording,
     WatchChunk,
+    WristHour,
+    as_utc,
 )
 from app.watch import encode_chunk
+from app.wrist_features import FEATURE_NAMES, hour_features
 
 
 def make_patient(db, conditions=None):
@@ -803,27 +807,31 @@ def test_prediction_keeps_the_hour_it_scored(client, db, sign_in, patient_user):
 # ---------- Watch chunks ----------
 
 
-def watch_chunk(samples=600, start_ms=1761379200000, still=True):
-    # Lying still: 1 g straight down on z
-    xyz = []
-    for n in range(samples):
-        xyz += [0, 0, 4096] if still else [n % 50, -n % 30, 4096]
-    data = encode_chunk(start_ms, 100, 4096, xyz)
+def chunk_body(start_ms: int, xyz, rate_hz=100) -> dict:
+    """A chunk upload as the app sends it, from an (n, 3) array of counts at 4096 per g."""
+    data = encode_chunk(start_ms, rate_hz, 4096, xyz)
+    start = datetime.fromtimestamp(start_ms / 1000, UTC)
     return {
-        "client_id": f"watch:{start_ms}:100:{samples}",
-        "start": "2026-10-25T08:00:00Z",
-        "end": "2026-10-25T08:00:06Z",
+        "client_id": f"watch:{start_ms}:{rate_hz}:{len(xyz)}",
+        "start": start.isoformat(),
+        "end": (start + timedelta(seconds=len(xyz) / rate_hz)).isoformat(),
         "start_ms": start_ms,
-        "rate_hz": 100,
+        "rate_hz": rate_hz,
         "units": "g",
         "counts_per_g": 4096,
-        "samples": samples,
+        "samples": len(xyz),
         "wrist": "most_affected",
-        "worn_minutes": 1,
+        "worn_minutes": round(len(xyz) / rate_hz / 60),
         "format": "CLA1+gzip",
         "sha256": hashlib.sha256(data).hexdigest(),
         "data": base64.b64encode(data).decode(),
     }
+
+
+def watch_chunk(samples=600, start_ms=1761379200000, still=True):
+    # Lying still: 1 g straight down on z
+    xyz = [[0, 0, 4096] if still else [n % 50, -n % 30, 4096] for n in range(samples)]
+    return chunk_body(start_ms, np.array(xyz))
 
 
 def test_watch_chunk_saved_with_its_bytes(client, db, sign_in, patient_user):
@@ -874,6 +882,179 @@ def test_watch_chunks_only_for_parkinsons(client, db, sign_in, patient_user):
     enrolled(client, db, sign_in, patient_user, conditions=["heart_failure"])
 
     assert client.post("/v1/me/watch-chunks", json=watch_chunk()).status_code == 403
+
+
+# ---------- Wrist hours ----------
+
+HOUR = datetime(2026, 10, 25, 8, tzinfo=UTC)
+
+
+def ms(moment: datetime) -> int:
+    return round(moment.timestamp() * 1000)
+
+
+def at(minutes: float) -> int:
+    """This many minutes after HOUR, in ms since 1970."""
+    return ms(HOUR + timedelta(minutes=minutes))
+
+
+def counts(kind: str, seconds: float, rate_hz=100) -> np.ndarray:
+    """Lying still (1 g straight down on z), or moving like walking."""
+    t = np.arange(round(seconds * rate_hz)) / rate_hz
+    if kind == "still":
+        g = np.column_stack([0 * t, 0 * t, 1 + 0 * t])
+    else:
+        g = np.column_stack([0.3 * np.sin(2 * np.pi * 0.9 * t), 0.15 * np.sin(2 * np.pi * 1.7 * t),
+                             1 + 0.25 * np.sin(2 * np.pi * 1.8 * t)])
+    return np.round(g * 4096).astype(np.int16)
+
+
+def send(client, start_ms: int, kind="moving", seconds=60, rate_hz=100):
+    response = client.post("/v1/me/watch-chunks", json=chunk_body(start_ms, counts(kind, seconds, rate_hz), rate_hz))
+    assert response.status_code == 201
+
+
+def wrist_hours(db) -> dict:
+    db.expire_all()
+    return {as_utc(hour.hour_start): hour for hour in db.scalars(select(WristHour))}
+
+
+def test_hour_fills_in_as_chunks_arrive(client, db, sign_in, patient_user):
+    enrolled(client, db, sign_in, patient_user)
+
+    send(client, at(0), seconds=120)
+    first = wrist_hours(db)[HOUR]
+    first_counts = (first.chunk_count, first.valid_seconds, first.status)
+    send(client, at(2), seconds=120)
+
+    hour = wrist_hours(db)[HOUR]
+    assert first_counts == (1, 120, "ok")
+    assert (hour.chunk_count, hour.valid_seconds, hour.n_gaps, hour.status) == (2, 240, 0, "ok")
+    assert (hour.worn, hour.worn_seconds, hour.wrist, hour.feature_spec_version) == (True, 240, "most_affected", 3)
+
+
+def test_hour_is_filtered_whole_as_mlmodel_does(client, db, sign_in, patient_user):
+    enrolled(client, db, sign_in, patient_user)
+
+    send(client, at(0), seconds=120)
+    send(client, at(5), seconds=120)
+
+    hour = wrist_hours(db)[HOUR]
+    joined = np.concatenate([counts("moving", 120), counts("moving", 120)]) / 4096
+    assert {name: getattr(hour, name) for name in FEATURE_NAMES} == pytest.approx(hour_features(joined))
+    assert hour.n_gaps == 1
+
+
+def test_chunk_across_the_hour_counts_in_both(client, db, sign_in, patient_user):
+    enrolled(client, db, sign_in, patient_user)
+
+    send(client, at(-1), seconds=120)
+
+    hours = wrist_hours(db)
+    assert sorted(hours) == [HOUR - timedelta(hours=1), HOUR]
+    assert [(h.chunk_count, h.valid_seconds) for h in hours.values()] == [(1, 60), (1, 60)]
+
+
+def test_chunk_sent_twice_counts_once(client, db, sign_in, patient_user):
+    enrolled(client, db, sign_in, patient_user)
+    chunk = chunk_body(at(0), counts("moving", 60))
+
+    client.post("/v1/me/watch-chunks", json=chunk)
+    client.post("/v1/me/watch-chunks", json=chunk)
+
+    [hour] = wrist_hours(db).values()
+    assert (hour.chunk_count, hour.valid_seconds) == (1, 60)
+
+
+def test_long_stillness_means_not_worn(client, db, sign_in, patient_user, monkeypatch):
+    monkeypatch.setattr(settings, "wrist_nonwear_minutes", 2)
+    enrolled(client, db, sign_in, patient_user)
+
+    send(client, at(0), "still", seconds=180)
+
+    hour = wrist_hours(db)[HOUR]
+    assert (hour.worn, hour.worn_seconds, hour.valid_seconds) == (False, 0, 180)
+    assert hour.still_fraction == 1.0
+
+
+def test_short_stillness_like_sleep_stays_worn(client, db, sign_in, patient_user, monkeypatch):
+    monkeypatch.setattr(settings, "wrist_nonwear_minutes", 2)
+    enrolled(client, db, sign_in, patient_user)
+
+    send(client, at(0), "moving")
+    send(client, at(1), "still")
+    send(client, at(2), "moving")
+
+    hour = wrist_hours(db)[HOUR]
+    assert (hour.worn, hour.worn_seconds) == (True, 180)
+
+
+def test_stillness_running_into_the_next_hour_updates_both(client, db, sign_in, patient_user, monkeypatch):
+    monkeypatch.setattr(settings, "wrist_nonwear_minutes", 2)
+    enrolled(client, db, sign_in, patient_user)
+    before = HOUR - timedelta(hours=1)
+
+    send(client, at(-1), "still")
+    worn_with_one_minute = wrist_hours(db)[before].worn
+    send(client, at(0), "still")
+
+    hours = wrist_hours(db)
+    assert worn_with_one_minute is True
+    assert (hours[before].worn, hours[HOUR].worn) == (False, False)
+
+
+def test_still_stretch_broken_by_a_gap_stays_worn(client, db, sign_in, patient_user, monkeypatch):
+    monkeypatch.setattr(settings, "wrist_nonwear_minutes", 2)
+    enrolled(client, db, sign_in, patient_user)
+
+    send(client, at(0), "still", seconds=70)
+    send(client, at(1.5), "still", seconds=70)
+
+    assert wrist_hours(db)[HOUR].worn is True
+
+
+def test_hour_with_too_little_data_has_no_features(client, db, sign_in, patient_user):
+    enrolled(client, db, sign_in, patient_user)
+
+    send(client, at(0), seconds=30)
+
+    hour = wrist_hours(db)[HOUR]
+    assert (hour.status, hour.valid_seconds, hour.move_mean) == ("insufficient_data", 30, None)
+
+
+def test_hour_at_another_rate_is_not_worked_out(client, db, sign_in, patient_user):
+    enrolled(client, db, sign_in, patient_user)
+
+    send(client, at(0), seconds=120, rate_hz=50)
+
+    hour = wrist_hours(db)[HOUR]
+    assert (hour.status, hour.valid_seconds, hour.worn, hour.move_mean) == ("unsupported_rate", 0, None, None)
+
+
+def test_wrist_hours_gives_the_phone_finished_hours(client, db, sign_in, patient_user):
+    enrolled(client, db, sign_in, patient_user)
+    this_hour = datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
+    for hours_ago in (2, 1, 0):
+        send(client, ms(this_hour - timedelta(hours=hours_ago)))
+
+    last = client.get("/v1/me/wrist-hours").json()["hours"]
+    since = client.get("/v1/me/wrist-hours", params={"since": (this_hour - timedelta(hours=2)).isoformat()}).json()
+
+    assert [datetime.fromisoformat(h["hour_start"]) for h in last] == [this_hour - timedelta(hours=1)]
+    assert last[0]["status"] == "ok" and last[0]["worn"] is True
+    assert set(last[0]["features"]) == set(FEATURE_NAMES)
+    assert [datetime.fromisoformat(h["hour_start"]) for h in since["hours"]] == [
+        this_hour - timedelta(hours=2), this_hour - timedelta(hours=1),
+    ]
+
+
+def test_wrist_hours_are_only_the_patients_own(client, db, sign_in, patient_user, other_patient_user):
+    enrolled(client, db, sign_in, patient_user)
+    send(client, ms(datetime.now(UTC) - timedelta(hours=2)))
+
+    enrolled(client, db, sign_in, other_patient_user)
+
+    assert client.get("/v1/me/wrist-hours").json() == {"hours": []}
 
 
 # ---------- Phone model ----------

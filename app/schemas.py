@@ -302,6 +302,30 @@ class WatchChunkSaved(BaseModel):
     client_id: str
 
 
+class WristHourOut(BaseModel):
+    """One clock hour of wrist movement, worked out on the server from the
+    hour's watch chunks: the phone model's inputs for that hour."""
+
+    hour_start: datetime
+    wrist: str = Field(examples=["most_affected"])
+    # ok, insufficient_data (under 60 s of samples) or unsupported_rate (no 100 Hz chunks)
+    status: Literal["ok", "insufficient_data", "unsupported_rate"]
+    # Worn for at least half of valid_seconds. Empty with no samples to judge
+    worn: bool | None
+    valid_seconds: int
+    worn_seconds: int
+    chunk_count: int
+    feature_spec_version: int = Field(examples=[3])
+    # The model's inputs by name, like {"move_mean": 0.0052, ...}. Empty unless status is ok
+    features: dict[str, float | None] | None
+    # When the hour was last worked out: a chunk that arrives late changes it
+    computed_at: datetime
+
+
+class WristHourList(BaseModel):
+    hours: list[WristHourOut]
+
+
 # ---------- Care portal ----------
 
 class CreatePatientRequest(BaseModel):

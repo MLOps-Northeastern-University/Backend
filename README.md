@@ -90,7 +90,7 @@ If another PostgreSQL already uses port 5432 on your laptop, map the container t
 
 - **Patients:** each patient's conditions, status, one-time code (for patients made on this page, while the API runs), whether a push token is saved, and the newest thing their phone sent.
 - **To the phone:** create a patient, set the care team, add or cancel an appointment, send a message, add a lab result with a PDF, change the prescription, answer a request, set the watch settings, choose the phone model, and end monitoring.
-- **From the phone:** the newest 20 readings, check-ins, doses, predictions, watch chunks, requests, profile changes, model statuses, and whether the patient stopped sharing.
+- **From the phone:** the newest 20 readings, check-ins, alerts, doses, predictions, watch chunks, wrist hours, requests, profile changes, model statuses, and whether the patient stopped sharing.
 
 The phone picks up changes at its next sync: when the app opens, on **Sync now** on Today, and every hour. There are no pushes yet, so tap Sync now to see a change at once.
 
@@ -119,6 +119,14 @@ UPDATE model_versions SET rollout_percent = 0 WHERE model_id = 'parkinsons-risk-
 
 A model set for one patient on `/dev` overrides the rollout for that patient.
 
+**Wrist hours:** each new watch chunk updates the clock hours (UTC) it covers in the `wrist_hours` table. Each hour gets the phone model's 7 inputs, worked out from all of that hour's chunks with a copy of MLModel's feature maths (`app/wrist_features.py`), so a partial hour fills in as the rest arrives. Only 100 Hz chunks are used, the rate the model was trained on. There is no temperature on the watch, so an hour counts as worn unless more than half of it is in a still stretch of at least `WRIST_NONWEAR_MINUTES` (60 by default, so sleep still counts as worn). The phone gets finished hours from `GET /v1/me/wrist-hours`. To work out the hours again from every stored chunk (chunks sent before this, or after changing the setting):
+
+```bash
+python -m scripts.compute_wrist_hours
+```
+
+`tests/test_wrist_features.py` checks the copy against MLModel's own code. If MLModel's features change, change `app/wrist_features.py` to match and make the saved results again with `scripts/make_wrist_features_golden.py`.
+
 ## Configuration
 
 Copy `.env.example` to `.env` and fill in local values. Never commit real secrets. They live in GitHub and cloud secret stores.
@@ -144,7 +152,8 @@ Every request except `/healthz` sends `Authorization: Bearer <Firebase ID token>
 | `POST /v1/me/doses` | Patient app | Saves when the patient took each medicine |
 | `POST /v1/me/readings` | Patient app | Saves health readings (steps, heart rate, sleep, glucose, blood pressure, weight, ...), up to 500 per call, and lists the ones it rejected |
 | `POST /v1/me/predictions` | Patient app | Saves results of the model on the phone, up to 500 per call |
-| `POST /v1/me/watch-chunks` | Patient app | Saves about ten minutes of continuous wrist movement (Parkinson's only), checked against its sha256 |
+| `POST /v1/me/watch-chunks` | Patient app | Saves about ten minutes of continuous wrist movement (Parkinson's only), checked against its sha256, and updates the hours it covers |
+| `GET /v1/me/wrist-hours?since=` | Patient app | Finished hours of wrist movement with the model's 7 inputs: the last one, or up to 24 from `since` |
 | `GET /v1/me/messages?after=` | Patient app | Messages from the care team newer than the given id, 50 at a time |
 | `GET /v1/me/labs` | Patient app | Lab results |
 | `GET /v1/me/labs/{id}/file` | Patient app | A lab report as a PDF |

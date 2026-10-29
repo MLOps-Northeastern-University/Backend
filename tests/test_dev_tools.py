@@ -8,6 +8,7 @@ from sqlalchemy import select
 from app.main import app
 from app.models import LabResult, Message, ModelVersion, Patient, Prescription
 from app.routers import dev_tools
+from tests.test_patient_app import at, chunk_body, counts
 
 if not any(getattr(route, "path", "").startswith("/dev") for route in app.routes):
     app.include_router(dev_tools.router)
@@ -126,6 +127,18 @@ def test_page_shows_alerts_from_check_ins(client, sign_in, patient_user, made):
 
     assert "Alerts for the care team" in page
     assert "FALL_REPORTED" in page
+
+
+def test_page_shows_wrist_hours_from_watch_chunks(client, sign_in, patient_user, made):
+    patient, code = made
+    sign_in(patient_user)
+    client.post("/v1/enroll", json={"code": code})
+    client.post("/v1/me/watch-chunks", json=chunk_body(at(0), counts("moving", 120)))
+
+    page = client.get(f"/dev?p={patient.id}").text
+
+    assert "Wrist hours (worked out from the chunks)" in page
+    assert "<td>120</td>" in page and "<td>ok</td>" in page
 
 
 def test_model_form_picks_from_the_registry(client, db, made):

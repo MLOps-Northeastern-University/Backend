@@ -1,6 +1,6 @@
 import base64
 import binascii
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pydantic import TypeAdapter, ValidationError
@@ -28,6 +28,8 @@ from app.models import (
     Reading,
     Recording,
     WatchChunk,
+    WristHour,
+    as_utc,
     utc_now,
 )
 from app.packs import check_answers, fired_rules, load_pack
@@ -69,9 +71,11 @@ from app.schemas import (
     UploadResult,
     WatchChunkSaved,
     WatchChunkUpload,
+    WristHourList,
 )
 from app.watch import BadChunk, decode_chunk, sha256_hex
 from app.security import hash_secret, normalize_code
+from app.wrist_hours import update_hours_near, wrist_hour_view
 
 router = APIRouter(prefix="/v1", tags=["Patient app"])
 
@@ -706,8 +710,43 @@ def upload_watch_chunk(
         except IntegrityError:
             db.rollback()
             saved = earlier()
+        else:
+            # Work out again the hours this chunk adds to, with it
+            end_ms = chunk["start_ms"] + chunk["samples"] * 1000 / chunk["rate_hz"]
+            update_hours_near(db, enrollment.patient_id, chunk["start_ms"], end_ms)
+            db.commit()
 
     return WatchChunkSaved(id=saved.id, client_id=saved.client_id)
+
+
+WRIST_HOURS_PER_CALL = 24
+
+
+@router.get("/me/wrist-hours", response_model=WristHourList, responses=PATIENT_ERRORS)
+def get_wrist_hours(
+    since: datetime | None = Query(
+        default=None, description="Every finished hour starting at or after this time, oldest first, at most 24"
+    ),
+    enrollment: Enrollment = Depends(current_enrollment),
+    db: Session = Depends(get_db),
+):
+    """Finished clock hours of wrist movement, worked out on the server from the
+    watch chunks, for the phone's model. Without since, only the last finished
+    hour. A chunk that arrives late can still change an hour: computed_at says
+    when it was worked out."""
+    finished = select(WristHour).where(
+        WristHour.patient_id == enrollment.patient_id,
+        WristHour.hour_start <= utc_now() - timedelta(hours=1),
+    )
+    if since is None:
+        rows = db.scalars(finished.order_by(WristHour.hour_start.desc()).limit(1))
+    else:
+        rows = db.scalars(
+            finished.where(WristHour.hour_start >= as_utc(since))
+            .order_by(WristHour.hour_start)
+            .limit(WRIST_HOURS_PER_CALL)
+        )
+    return WristHourList(hours=[wrist_hour_view(row) for row in rows])
 
 
 # ---------- The model the phone runs ----------

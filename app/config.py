@@ -32,6 +32,11 @@ class Settings(BaseSettings):
     # In .env, write it as a list: STAFF_EMAIL_DOMAINS=["mednova-hospital.org"]
     staff_email_domains: list[str] = ["mednova-hospital.org"]
 
+    # The watch counts as off the wrist after this many minutes of near-total
+    # stillness (every second under 0.01 g of movement). Long, so sleep still
+    # counts as worn. scripts/compute_wrist_hours.py applies a change to stored hours.
+    wrist_nonwear_minutes: int = 60
+
     # Laptop only, never on Cloud Run. Accept bearer tokens starting with "dev-"
     # as anonymous patients without asking Firebase, so a phone can test against
     # a local API before the team's Firebase project is set up.
