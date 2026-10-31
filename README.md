@@ -91,6 +91,7 @@ If another PostgreSQL already uses port 5432 on your laptop, map the container t
 - **Patients:** each patient's conditions, status, one-time code (for patients made on this page, while the API runs), whether a push token is saved, and the newest thing their phone sent.
 - **To the phone:** create a patient, set the care team, add or cancel an appointment, send a message, add a lab result with a PDF, change the prescription, answer a request, set the watch settings, choose the phone model, and end monitoring.
 - **From the phone:** the newest 20 readings, check-ins, alerts, doses, predictions, watch chunks, wrist hours, requests, profile changes, model statuses, and whether the patient stopped sharing.
+- **The model, every patient:** the newest night of model metrics.
 
 The phone picks up changes at its next sync: when the app opens, on **Sync now** on Today, and every hour. There are no pushes yet, so tap Sync now to see a change at once.
 
@@ -126,6 +127,23 @@ python -m scripts.compute_wrist_hours
 ```
 
 `tests/test_wrist_features.py` checks the copy against MLModel's own code. If MLModel's features change, change `app/wrist_features.py` to match and make the saved results again with `scripts/make_wrist_features_golden.py`.
+
+**Model metrics:** `python -m scripts.compute_model_metrics [2026-10-28]` works out one night (a UTC day, yesterday by default) into `model_metrics`, replacing that night's rows, so it is safe to run again. Nothing runs it on a timer yet. For each model:
+
+| Metric | What it says |
+|---|---|
+| `predictions`, `off_risk_mean`, `nudge_rate`, `latency_ms_p95` | What the phones scored. `nudge_rate` uses the model's own `nudge_above` |
+| `checkin_pairs`, `off_recall`, `off_precision`, `accuracy`, `brier` | Each scored hour against the patient's newest check-in for the same hour that answered kinesia (`hour_start` = `period_start`). Off is kinesia -1 to -3, as in MLModel; Asleep is left out. An `off_risk` of 0.5 or more counts as off |
+| `psi_<input>` | How far each input has drifted from the model's training data (under 0.1 is the same, over 0.25 a big shift), from the inputs of the night and the 6 before it. With fewer than 200 the row has its count but no value, since a handful of hours look like a big shift by chance |
+| `status_<status>` | What the phones did with the model: active, failed, rolled_back, ... |
+
+`wrist_hours`, `worn_hour_share`, `usable_hour_share` and `chunk_delay_minutes_p95` are about the data, so their model is empty. The check-in numbers are also worked out by sex and by age group, but only when every group of that kind has at least 5 patients: fewer mean nothing and could point to who they are, and a group held back on its own could be worked out as `all` minus the others.
+
+Drift needs the model's training statistics in `model_versions.training_stats`, read from `models/<model_id>.stats.json` next to the model file (kept out of git with it, since it comes from the dataset). The demo models have no training data, so make a stand-in from an MLModel training table, with both wrists pooled, then run `seed_models` again:
+
+```bash
+python -m scripts.make_training_stats ../MLModel/Data_Pipeline/data/processed/hourly_features.csv parkinsons-risk-demo-v1 parkinsons-risk-demo-v2
+```
 
 ## Configuration
 

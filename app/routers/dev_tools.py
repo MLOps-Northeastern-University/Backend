@@ -28,6 +28,7 @@ from app.models import (
     Enrollment,
     LabResult,
     Message,
+    ModelMetric,
     ModelStatus,
     ModelVersion,
     Patient,
@@ -580,8 +581,25 @@ def page(p: str | None = None, note: str | None = None, db: Session = Depends(ge
         selected=selected_title,
         from_phone=from_phone or '<p class="muted">Create a patient to see what their phone sends.</p>',
         to_phone=to_phone,
+        metrics=model_metrics_table(db),
         now=e(when(utc_now())),
     ))
+
+
+def model_metrics_table(db: Session) -> str:
+    """The newest night of model_metrics, for every patient."""
+    night = db.scalar(select(func.max(ModelMetric.night)))
+    rows = [] if night is None else [
+        [e(m.model_id or "(the data)"), e(m.name), e(m.slice),
+         e(f"{m.value:.4g}" if m.value is not None else ""), e(m.count)]
+        for m in db.scalars(
+            select(ModelMetric).where(ModelMetric.night == night)
+            .order_by(ModelMetric.model_id.nulls_first(), ModelMetric.name, ModelMetric.slice)
+        )
+    ]
+    title = f"Model metrics for {night} (UTC)" if night else "Model metrics"
+    return table(title, ["Model", "Metric", "Slice", "Value", "Count"], rows,
+                 "None yet. Run python -m scripts.compute_model_metrics.")
 
 
 def to_phone_forms(db: Session, patient: Patient) -> str:
@@ -807,6 +825,8 @@ PAGE = """<!doctype html>
 {to_phone}
 <h2>From the phone: {selected}</h2>
 {from_phone}
+<h2>The model, every patient</h2>
+{metrics}
 <script>
   // Drop the one-time note from the address, so a reload doesn't show it again
   const url = new URL(location.href);

@@ -441,6 +441,10 @@ class ModelVersion(Base):
     inputs: Mapped[list[str]] = mapped_column(JSON)
     output: Mapped[dict] = mapped_column(JSON)
     test_cases: Mapped[list[dict]] = mapped_column(JSON)
+    # What the training data's inputs looked like, one wrist, for drift checks:
+    # {"rows": 236, "features": {"move_mean": {"mean", "std", "edges", "shares"}}}.
+    # Exported with the model (models/<model_id>.stats.json). Empty without one
+    training_stats: Mapped[dict | None] = mapped_column(JSON)
 
     # The file in the models folder for now, a Cloud Storage path later
     tflite_path: Mapped[str] = mapped_column(String(500))
@@ -460,6 +464,30 @@ class ModelVersion(Base):
     # Firebase ID of the staff member who changed the rollout
     rolled_out_by: Mapped[str | None] = mapped_column(String(128))
     rolled_out_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class ModelMetric(Base):
+    """One number about the model in use for one night (a UTC day), overall or
+    for one group of patients, written by scripts/compute_model_metrics.py. It
+    holds no patient IDs, so it can stay after patient data is deleted."""
+
+    __tablename__ = "model_metrics"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    night: Mapped[date] = mapped_column(Date, index=True)
+    # Empty for numbers about the data rather than one model, like worn_hour_share
+    model_id: Mapped[str | None] = mapped_column(String(100))
+    # Like off_recall, nudge_rate or psi_move_mean
+    name: Mapped[str] = mapped_column(String(60))
+    # all, or a group like sex=female or age_group=65+. Groups under 5 patients aren't written
+    slice: Mapped[str] = mapped_column(String(100), default="all")
+    value: Mapped[float | None] = mapped_column(Float)
+    # How many rows the value comes from (predictions, hour pairs, wrist hours, ...)
+    count: Mapped[int] = mapped_column()
+    # More about the value, like the confusion matrix and the cut-off
+    details: Mapped[dict | None] = mapped_column(JSON)
+
+    computed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 
 class Alert(Base):

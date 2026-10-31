@@ -11,6 +11,8 @@ __pycache__/
 firebase-service-account.json
 
 # Data and models: never commit these (see "Data rules" in the README).
+# The models folder holds the phone models and their training statistics.
+/models/
 # Pointer files from a data versioning tool (*.dvc) are still allowed.
 /data/**
 !/data/**/

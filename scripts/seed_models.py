@@ -15,4 +15,5 @@ with SessionLocal() as db:
         if model is None:
             print(f"Skipped {entry['model_id']}: no {entry['model_id']}.tflite in {MODELS_DIR}")
         else:
-            print(f"{model.model_id}: {model.status}, {model.rollout_percent}% of patients")
+            stats = "training statistics" if model.training_stats else "no training statistics, so no drift metrics"
+            print(f"{model.model_id}: {model.status}, {model.rollout_percent}% of patients, {stats}")

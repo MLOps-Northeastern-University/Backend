@@ -1237,6 +1237,20 @@ def test_registering_a_model_again_keeps_its_rollout(db, demo_models):
     assert (v2.status, v2.rollout_percent) == ("canary", 10)
 
 
+def test_training_statistics_added_from_next_to_the_model_file(db, demo_models):
+    set_rollout(db, "parkinsons-risk-demo-v1", "canary", 10)
+    stats = {"rows": 2, "features": {"move_mean": {"mean": 0.05, "std": 0.01, "edges": [0.05], "shares": [0.5, 0.5]}}}
+    (demo_models / "parkinsons-risk-demo-v1.stats.json").write_text(json.dumps(stats))
+
+    for entry, status, rollout_percent in phone_models.DEMO_MODELS:
+        phone_models.register_model(db, entry, status, rollout_percent)
+
+    db.expire_all()
+    v1, v2 = db.get(ModelVersion, "parkinsons-risk-demo-v1"), db.get(ModelVersion, "parkinsons-risk-demo-v2")
+    assert (v1.training_stats, v1.status, v1.rollout_percent) == (stats, "canary", 10)
+    assert v2.training_stats is None
+
+
 def test_model_without_a_file_is_not_registered(db, tmp_path, monkeypatch):
     monkeypatch.setattr(phone_models, "MODELS_DIR", tmp_path)
     entry, status, rollout_percent = phone_models.DEMO_MODELS[0]

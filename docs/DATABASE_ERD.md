@@ -372,6 +372,7 @@ erDiagram
         json inputs "the 7 feature names"
         json output "off_risk, nudge_above"
         json test_cases
+        json training_stats "for drift checks"
         varchar(500) tflite_path
         varchar(64) sha256
         bigint size_bytes
@@ -384,13 +385,14 @@ erDiagram
     }
     model_metrics {
         uuid id PK
-        varchar(100) model_id
-        date night
-        varchar(60) name
-        varchar(100) slice "e.g. hoehn_yahr=3"
+        date night "a UTC day"
+        varchar(100) model_id "empty for numbers about the data"
+        varchar(60) name "e.g. off_recall, psi_move_mean"
+        varchar(100) slice "all, or e.g. sex=female with 5+ patients"
         float value
         integer count
-        json details
+        json details "e.g. confusion matrix, cutoff"
+        timestamptz computed_at
     }
     scores {
         uuid id PK

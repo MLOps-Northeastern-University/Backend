@@ -4,9 +4,12 @@ The registry is the model_versions table; scripts/seed_models.py adds the demo
 models to it. The model files are not in git (the data file check blocks
 .tflite). Copy the app's demo models into the models folder to serve them:
 AndroidApp/app/src/main/assets/demo/models/parkinsons-risk-demo-v*.tflite.
-A model whose file is missing is simply not offered.
+A model whose file is missing is simply not offered. Next to a model's file,
+<model_id>.stats.json holds its training statistics for the drift metrics
+(scripts/make_training_stats.py).
 """
 import hashlib
+import json
 from pathlib import Path
 from uuid import UUID
 
@@ -48,11 +51,21 @@ DEMO_MODELS = [
 ]
 
 
+def read_training_stats(model_id: str) -> dict | None:
+    """The model's training statistics from models/<model_id>.stats.json, or None."""
+    path = MODELS_DIR / f"{model_id}.stats.json"
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+
+
 def register_model(db: Session, entry: dict, status: str = "candidate", rollout_percent: int = 0) -> ModelVersion | None:
     """Add a model from the models folder to the registry, with its file's size and
-    sha256. None when the file isn't there. A model already registered is left as it is."""
+    sha256 and its training statistics. None when the file isn't there. A model
+    already registered keeps its rollout; only missing training statistics are added."""
     existing = db.get(ModelVersion, entry["model_id"])
     if existing is not None:
+        if existing.training_stats is None:
+            existing.training_stats = read_training_stats(existing.model_id)
+            db.commit()
         return existing
     path = MODELS_DIR / f"{entry['model_id']}.tflite"
     if not path.is_file():
@@ -63,6 +76,7 @@ def register_model(db: Session, entry: dict, status: str = "candidate", rollout_
         tflite_path=path.name,
         sha256=hashlib.sha256(data).hexdigest(),
         size_bytes=len(data),
+        training_stats=read_training_stats(entry["model_id"]),
         status=status,
         rollout_percent=rollout_percent,
     )

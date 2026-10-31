@@ -1,12 +1,13 @@
 """The /dev page and its forms. CI doesn't turn DEV_TOOLS on, so the tests
 add the page to the app themselves."""
+from datetime import date
 from urllib.parse import parse_qs, urlparse
 
 import pytest
 from sqlalchemy import select
 
 from app.main import app
-from app.models import LabResult, Message, ModelVersion, Patient, Prescription
+from app.models import LabResult, Message, ModelMetric, ModelVersion, Patient, Prescription
 from app.routers import dev_tools
 from tests.test_patient_app import at, chunk_body, counts
 
@@ -139,6 +140,22 @@ def test_page_shows_wrist_hours_from_watch_chunks(client, sign_in, patient_user,
 
     assert "Wrist hours (worked out from the chunks)" in page
     assert "<td>120</td>" in page and "<td>ok</td>" in page
+
+
+def test_page_shows_the_newest_night_of_model_metrics(client, db):
+    db.add_all([
+        ModelMetric(night=date(2026, 11, 13), model_id="parkinsons-risk-demo-v1", name="off_recall", value=0.4, count=9),
+        ModelMetric(night=date(2026, 11, 14), model_id="parkinsons-risk-demo-v1", name="off_recall", value=0.75,
+                    count=12),
+        ModelMetric(night=date(2026, 11, 14), model_id=None, name="worn_hour_share", value=0.9, count=40),
+    ])
+    db.commit()
+
+    page = client.get("/dev").text
+
+    assert "Model metrics for 2026-11-14 (UTC)" in page
+    assert "<td>0.75</td>" in page and "<td>0.4</td>" not in page
+    assert "(the data)" in page
 
 
 def test_model_form_picks_from_the_registry(client, db, made):
