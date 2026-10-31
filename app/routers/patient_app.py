@@ -1,5 +1,6 @@
 import base64
 import binascii
+import math
 from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
@@ -65,7 +66,6 @@ from app.schemas import (
     RequestCreate,
     RequestCreated,
     RequestList,
-    ResponseSaved,
     ResponseUpload,
     StopSharingRequest,
     UploadResult,
@@ -223,61 +223,81 @@ def upload_recording(
     return RecordingSaved(id=recording.id, sample_count=len(body.samples))
 
 
+def on_the_hour(moment: datetime) -> bool:
+    """True for a time exactly on a UTC clock hour, like 14:00:00. Hours are
+    matched by equality, so 14:00:03 would match nothing."""
+    moment = moment.astimezone(UTC)
+    return moment.minute == 0 and moment.second == 0 and moment.microsecond == 0
+
+
 @router.post(
     "/me/responses",
     status_code=status.HTTP_201_CREATED,
-    response_model=ResponseSaved,
-    responses={
-        **PATIENT_ERRORS,
-        422: {"description": "Not one of this patient's conditions, or answers don't fit the pack"},
-    },
+    response_model=UploadResult,
+    responses=PATIENT_ERRORS,
 )
 def upload_responses(
     body: ResponseUpload,
     enrollment: Enrollment = Depends(current_enrollment),
     db: Session = Depends(get_db),
 ):
-    """Save the patient's answers to one condition's daily questions. Answers that
-    set off one of the pack's safety rules (a fall) open an alert for the care team."""
-    if body.condition not in enrollment.patient.conditions:
-        raise HTTPException(
-            status.HTTP_422_UNPROCESSABLE_CONTENT, "This patient isn't monitored for that condition."
-        )
+    """Save check-in answers, one item per pack, at most 50 per call.
 
-    pack = load_pack(body.condition)
-    problem = check_answers(pack, body.answers)
-    if problem:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, problem)
+    pack_id is one of the patient's conditions, and the answers are checked
+    against that pack. A pack that asks about one hour has period_start, the
+    UTC hour the answers describe (14:00 for 14:00 to 15:00). Items for another
+    condition (UNKNOWN_PACK), without answered_at or answers (MISSING_FIELD),
+    with answers that don't fit the pack (BAD_ANSWER), with a period_start
+    that is unreadable, after answered_at (BAD_PERIOD) or not on the hour
+    (NOT_ON_THE_HOUR), or with NaN or Infinity in them (BAD_NUMBER) are listed
+    in rejected. Answers that set off one of the pack's safety rules (a fall)
+    open an alert for the care team."""
 
-    # Sent before and its answer lost: give the first answer again
-    if body.client_id:
-        earlier = db.scalar(
-            select(QuestionnaireResponse).where(
-                QuestionnaireResponse.patient_id == enrollment.patient_id,
-                QuestionnaireResponse.client_id == body.client_id,
-            )
-        )
-        if earlier is not None:
-            return ResponseSaved(id=earlier.id, condition=earlier.condition, pack_version=earlier.pack_version)
+    def check_response(item: dict) -> tuple[str | None, dict]:
+        condition = item.get("pack_id")
+        if condition not in enrollment.patient.conditions:
+            return "UNKNOWN_PACK", {}
+        answered_at = parse_time(item.get("answered_at"))
+        answers = item.get("answers")
+        if answered_at is None or not isinstance(answers, dict) or not answers:
+            return "MISSING_FIELD", {}
+        pack = load_pack(condition)
+        if check_answers(pack, answers):
+            return "BAD_ANSWER", {}
+        period_start = None
+        if item.get("period_start") is not None:
+            period_start = parse_time(item["period_start"])
+            if period_start is None or period_start > answered_at:
+                return "BAD_PERIOD", {}
+            if not on_the_hour(period_start):
+                return "NOT_ON_THE_HOUR", {}
+        return None, {
+            "condition": condition,
+            "pack_version": pack["version"],
+            "answered_at": answered_at,
+            "period_start": period_start,
+            "period_end": period_start + timedelta(hours=1) if period_start else None,
+        }
 
-    response = QuestionnaireResponse(
-        patient_id=enrollment.patient_id,
-        client_id=body.client_id,
-        condition=body.condition,
-        pack_version=pack["version"],
-        answers=body.answers,
-        answered_at=body.answered_at,
-    )
-    db.add(response)
-    for rule in fired_rules(pack, body.answers):
-        db.add(Alert(
+    def make_row(item, client_id, fields):
+        trigger = item.get("trigger")
+        # Only called for answers not stored before, so a resent fall opens one alert
+        for rule in fired_rules(load_pack(fields["condition"]), item["answers"]):
+            db.add(Alert(
+                patient_id=enrollment.patient_id,
+                kind="safety_rule",
+                rule_id=rule.get("id"),
+                reason=f"Check-in: {rule['when']}",
+            ))
+        return QuestionnaireResponse(
             patient_id=enrollment.patient_id,
-            kind="safety_rule",
-            rule_id=rule.get("id"),
-            reason=f"Check-in: {rule['when']}",
-        ))
-    db.commit()
-    return ResponseSaved(id=response.id, condition=response.condition, pack_version=response.pack_version)
+            client_id=client_id,
+            answers=item["answers"],
+            trigger=trigger[:30] if isinstance(trigger, str) else None,
+            **fields,
+        )
+
+    return store_batch(db, QuestionnaireResponse, enrollment.patient_id, body.responses, check_response, make_row)
 
 
 @router.post(
@@ -541,6 +561,18 @@ def check_reading(item: dict) -> tuple[str | None, dict]:
     return None, times
 
 
+def has_bad_number(value) -> bool:
+    """NaN or Infinity anywhere in an item. JSON reads them, but the database's
+    JSON columns can't store them, so one would fail the whole batch."""
+    if isinstance(value, float):
+        return not math.isfinite(value)
+    if isinstance(value, dict):
+        return any(has_bad_number(v) for v in value.values())
+    if isinstance(value, list):
+        return any(has_bad_number(v) for v in value)
+    return False
+
+
 def store_batch(db: Session, model, patient_id, items: list[dict], check, make_row) -> UploadResult:
     """Check each item on its own, store the good ones once each, and say why
     the others weren't stored. An item already stored counts as accepted."""
@@ -550,7 +582,12 @@ def store_batch(db: Session, model, patient_id, items: list[dict], check, make_r
 
     for index, item in enumerate(items):
         client_id = client_ids[index] if isinstance(client_ids[index], str) else None
-        code, fields = check(item) if isinstance(item, dict) else ("BAD_ITEM", {})
+        if not isinstance(item, dict):
+            code, fields = "BAD_ITEM", {}
+        elif has_bad_number(item):
+            code, fields = "BAD_NUMBER", {}
+        else:
+            code, fields = check(item)
         if code is None and client_id is not None and len(client_id) > 128:
             code = "BAD_CLIENT_ID"
         if code:
@@ -587,8 +624,9 @@ def upload_readings(
     Each item has a metric and either a time (blood_glucose, weight,
     oxygen_saturation, resting_heart_rate, respiratory_rate, blood_pressure)
     or a start and end (heart_rate, steps, sleep_session). Items with an
-    unknown metric (UNKNOWN_METRIC) or without their times or values
-    (MISSING_FIELD) are listed in rejected; the others are stored. Values
+    unknown metric (UNKNOWN_METRIC), without their times or values
+    (MISSING_FIELD), or with NaN or Infinity in them (BAD_NUMBER) are listed
+    in rejected; the others are stored. Values
     aren't range-checked here, since the phone already does."""
 
     def make_row(item, client_id, times):
@@ -607,9 +645,12 @@ def check_prediction(item: dict) -> tuple[str | None, dict]:
     model_id = item.get("model_id")
     if not isinstance(model_id, str) or not model_id or len(model_id) > 100:
         return "MISSING_FIELD", {}
+    hour_start = parse_time(item.get("hour_start"))
+    if hour_start is not None and not on_the_hour(hour_start):
+        return "NOT_ON_THE_HOUR", {}
     return None, {
         "made_at": parse_time(item.get("made_at")),
-        "hour_start": parse_time(item.get("hour_start")),
+        "hour_start": hour_start,
     }
 
 
@@ -624,7 +665,12 @@ def upload_predictions(
     enrollment: Enrollment = Depends(current_enrollment),
     db: Session = Depends(get_db),
 ):
-    """Save what the model on the phone worked out, with its inputs, at most 500 per call."""
+    """Save what the model on the phone worked out, with its inputs, at most 500 per call.
+
+    hour_start, when sent, is the UTC hour the model scored (14:00 for 14:00 to
+    15:00), so it can be matched with that hour's check-in. One that isn't on
+    the hour is rejected (NOT_ON_THE_HOUR), as is one with NaN or Infinity in
+    it (BAD_NUMBER)."""
 
     def make_row(item, client_id, fields):
         pack_id = item.get("pack_id")

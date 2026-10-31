@@ -1,20 +1,30 @@
 {
   "id": "parkinsons",
-  "version": 1,
+  "version": 2,
   "name": "Parkinson's disease",
   "metrics": ["steps", "sleep_minutes", "resting_heart_rate", "tremor_minutes", "dyskinesia_minutes"],
   "questionnaire": {
     "ask": "daily 20:00",
+    "period": "hour",
     "questions": [
-      { "id": "off_episodes", "type": "scale_0_3", "text": "How often did your medicine wear off before the next dose today?" },
-      { "id": "tremor", "type": "scale_0_3", "text": "How bad was your shaking (tremor) today?" },
-      { "id": "freezing", "type": "yes_no", "text": "Did your feet feel stuck to the floor (freezing) today?" },
-      { "id": "fall", "type": "yes_no", "text": "Did you fall today?" },
-      { "id": "meds_on_time", "type": "yes_no", "text": "Did you take every Parkinson's medicine on time today?" }
+      { "id": "kinesia", "type": "choice",
+        "text": "Think of the last full hour (for example 2 to 3 pm if it is now 3:20). How was your movement?",
+        "options": ["Severe akinesia (could hardly move)", "Discomforting akinesia (stiff and slow)",
+                    "Slight akinesia (a little stiff or slow)", "Good", "Slight dyskinesia (a little extra movement)",
+                    "Discomforting dyskinesia (extra movement that bothered me)",
+                    "Severe dyskinesia (extra movement I couldn't control)", "Asleep"],
+        "scores": [-3, -2, -1, 0, 1, 2, 3, null] },
+      { "id": "tremor", "type": "choice", "text": "Any shaking (tremor) in that hour?",
+        "options": ["None", "Slight", "Severe"],
+        "scores": [0, 1, 2] },
+      { "id": "freezing", "type": "choice", "text": "Did your feet feel stuck to the floor (freezing) in that hour?",
+        "options": ["No", "Yes"] },
+      { "id": "fall", "type": "choice", "text": "Did you fall in that hour?",
+        "options": ["No", "Yes"] }
     ]
   },
   "safety_rules": [
-    { "id": "FALL_REPORTED", "when": "fall == yes", "show": "call_care_team" }
+    { "id": "FALL_REPORTED", "when": "answers.fall == \"Yes\"", "show": "call_care_team" }
   ],
   "model": "parkinsons-risk"
 }

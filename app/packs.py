@@ -27,18 +27,31 @@ def load_pack(condition: str) -> dict:
 
 def check_answers(pack: dict, answers: dict) -> str | None:
     """Say what's wrong with a patient's answers to a pack's questions,
-    or return None if they are all fine. Skipped questions are allowed."""
-    question_types = {q["id"]: q["type"] for q in pack["questionnaire"]["questions"]}
+    or return None if they are all fine. Skipped questions are allowed.
+
+    The types are the app's (core/pack/Question.java): a choice answer is one
+    of the options, a multi answer a list of them, a number answer a number
+    between min and max, a text answer at most 500 characters."""
+    questions = {q["id"]: q for q in pack["questionnaire"]["questions"]}
 
     for question_id, value in answers.items():
-        question_type = question_types.get(question_id)
-        if question_type is None:
+        question = questions.get(question_id)
+        if question is None:
             return f"Unknown question: {question_id}"
-        if question_type == "yes_no" and not isinstance(value, bool):
-            return f"{question_id} needs true or false"
-        # True and False count as numbers in Python, so rule them out first
-        if question_type == "scale_0_3" and (isinstance(value, bool) or value not in (0, 1, 2, 3)):
-            return f"{question_id} needs a number from 0 to 3"
+        kind, options = question["type"], question.get("options", [])
+        if kind == "choice" and value not in options:
+            return f"{question_id} needs one of {options}"
+        if kind == "multi" and (not isinstance(value, list) or not value or any(v not in options for v in value)):
+            return f"{question_id} needs a list from {options}"
+        if kind == "number":
+            # True and False count as numbers in Python, so rule them out first
+            if isinstance(value, bool) or not isinstance(value, int | float):
+                return f"{question_id} needs a number"
+            low, high = question.get("min"), question.get("max")
+            if (low is not None and value < low) or (high is not None and value > high):
+                return f"{question_id} needs a number from {low} to {high}"
+        if kind == "text" and (not isinstance(value, str) or not value.strip() or len(value) > 500):
+            return f"{question_id} needs a text of at most 500 characters"
 
     return None
 

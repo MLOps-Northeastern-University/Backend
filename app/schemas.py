@@ -125,22 +125,21 @@ class RecordingSaved(BaseModel):
 
 
 class ResponseUpload(BaseModel):
-    """Answers to one condition's daily questions. Question ids and answer
-    types come from the condition pack, and the API checks them against it."""
+    """Check-in answers, one item per pack. Question ids and answer types come
+    from the pack, and the API checks each item against it."""
 
-    condition: Condition = Field(examples=["parkinsons"])
-    client_id: ClientId | None = None
-    answered_at: datetime = Field(examples=[1760900000])
-    answers: dict[str, int | bool] = Field(
-        min_length=1,
-        examples=[{"off_episodes": 1, "tremor": 2, "freezing": False, "fall": False, "meds_on_time": True}],
+    responses: list[dict] = Field(
+        max_length=50,
+        examples=[[{
+            "client_id": "a9f3...uuid",
+            "pack_id": "parkinsons",
+            "pack_version": 2,
+            "answered_at": "2026-11-14T15:20:00Z",
+            "period_start": "2026-11-14T14:00:00Z",
+            "trigger": "daily",
+            "answers": {"kinesia": "Slight akinesia", "tremor": "None", "freezing": "No", "fall": "No"},
+        }]],
     )
-
-
-class ResponseSaved(BaseModel):
-    id: UUID
-    condition: str
-    pack_version: int
 
 
 class Dose(BaseModel):

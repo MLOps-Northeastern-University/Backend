@@ -186,6 +186,7 @@ erDiagram
         varchar(40) condition
         integer pack_version
         json answers "kinesia, tremor, freezing, fall"
+        varchar(30) trigger "new"
         timestamptz period_start "new"
         timestamptz period_end "new"
         timestamptz answered_at

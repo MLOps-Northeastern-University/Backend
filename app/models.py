@@ -119,7 +119,7 @@ class Recording(Base):
 
 
 class QuestionnaireResponse(Base):
-    """One set of answers to a condition pack's daily questions."""
+    """One set of answers to a condition pack's check-in questions."""
 
     __tablename__ = "responses"
     __table_args__ = (UniqueConstraint("patient_id", "client_id"),)
@@ -133,10 +133,17 @@ class QuestionnaireResponse(Base):
     condition: Mapped[str] = mapped_column(String(40))
     pack_version: Mapped[int] = mapped_column()
 
-    # {"tremor": 2, "fall": false, ...}, keyed by the question ids in the pack
+    # {"kinesia": "Good", "fall": "No", ...}, keyed by the question ids in the pack
     answers: Mapped[dict] = mapped_column(JSON)
+    # daily, care_team_request or patient: what made the patient answer
+    trigger: Mapped[str | None] = mapped_column(String(30))
 
     answered_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    # The clock hour the answers describe (UTC, on the hour), for packs that ask
+    # about one hour, to match it with that hour's prediction and wrist features.
+    # Empty for questions about the whole day.
+    period_start: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    period_end: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 
