@@ -2,9 +2,10 @@
 
 Entity-relationship diagrams for the tables in the MedNova tables document (DATABASE_TABLES.md): the target design, with the COPS changes applied.
 
-- **Types for the 17 built tables** come from the Backend (`app/models.py`, branch `basim`), as PostgreSQL types. Types for the tables still to build are proposals.
-- **Columns marked `new`** are changes the tables document asks for.
+- **Types for the 18 built tables** come from the Backend (`app/models.py`, branch `basim`), as PostgreSQL types. Types for the tables still to build (`patient_conditions`, `care_teams`, `staff`, `clinical_exams` and `outcomes`) are proposals.
+- **Columns marked `new`** are changes the tables document asks for that aren't built yet.
 - **`recordings` is left out,** since it should be removed.
+- **There's no `scores` table.** A patient's risk score, tier and its parts are worked out when the portal asks for them, from `predictions`, `responses`, `dose_events`, `alerts` and `wrist_hours`, so nothing has to keep them up to date. A table can come later if the team needs the scores' history.
 
 The first diagram shows every table and how they link. The next four show each group's columns.
 
@@ -47,7 +48,6 @@ erDiagram
     patients ||--o{ wrist_hours : ""
     patients ||--o{ predictions : ""
     patients ||--o{ model_statuses : ""
-    patients ||--o{ scores : ""
     patients ||--o{ alerts : ""
     prescriptions ||--o{ dose_events : medicine_id
     appointments |o--o{ patient_requests : appointment_id
@@ -186,9 +186,9 @@ erDiagram
         varchar(40) condition
         integer pack_version
         json answers "kinesia, tremor, freezing, fall"
-        varchar(30) trigger "new"
-        timestamptz period_start "new"
-        timestamptz period_end "new"
+        varchar(30) trigger "daily, care_team_request or patient"
+        timestamptz period_start "the UTC hour answered about"
+        timestamptz period_end
         timestamptz answered_at
         timestamptz received_at
     }
@@ -305,7 +305,6 @@ erDiagram
     patients ||--o{ wrist_hours : patient_id
     patients ||--o{ predictions : patient_id
     patients ||--o{ model_statuses : patient_id
-    patients ||--o{ scores : patient_id
     patients ||--o{ alerts : patient_id
     wrist_hours }o..|{ watch_chunks : "patient, hour"
     wrist_hours }o..o{ predictions : "patient, hour"
@@ -392,15 +391,6 @@ erDiagram
         float value
         integer count
         json details "e.g. confusion matrix, cutoff"
-        timestamptz computed_at
-    }
-    scores {
-        uuid id PK
-        uuid patient_id FK
-        varchar(40) condition
-        float score
-        varchar(20) tier "stable, watch, needs_review"
-        json parts
         timestamptz computed_at
     }
     alerts {
