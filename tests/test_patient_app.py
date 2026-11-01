@@ -215,10 +215,10 @@ def test_recording_only_for_parkinsons_patients(client, db, sign_in, patient_use
     assert response.status_code == 403
 
 
-# One check-in item as the app sends it (core/pack/CheckInResponse.java)
+# One check-in as the app sends it (core/pack/CheckInResponse.java), with the hour it asks about
 CHECK_IN = {
     "client_id": "checkin-1",
-    "pack_id": "parkinsons",
+    "condition": "parkinsons",
     "pack_version": 2,
     "answered_at": "2026-11-14T15:20:00Z",
     "period_start": "2026-11-14T14:00:00Z",
@@ -227,8 +227,8 @@ CHECK_IN = {
 }
 
 
-def send_check_ins(client, *items):
-    return client.post("/v1/me/responses", json={"responses": list(items)})
+def send_check_in(client, body=CHECK_IN):
+    return client.post("/v1/me/responses", json=body)
 
 
 def enrolled_parkinsons_patient(client, db, sign_in, patient_user):
@@ -241,11 +241,11 @@ def enrolled_parkinsons_patient(client, db, sign_in, patient_user):
 def test_upload_responses_saves_answers_and_their_hour(client, db, sign_in, patient_user):
     patient = enrolled_parkinsons_patient(client, db, sign_in, patient_user)
 
-    response = send_check_ins(client, CHECK_IN)
+    response = send_check_in(client)
 
     assert response.status_code == 201
-    assert response.json() == {"accepted": 1, "rejected": []}
     saved = db.scalars(select(QuestionnaireResponse)).one()
+    assert response.json() == {"id": str(saved.id), "condition": "parkinsons", "pack_version": 2}
     assert saved.patient_id == patient.id
     assert (saved.condition, saved.pack_version, saved.trigger) == ("parkinsons", 2, "daily")
     assert saved.answers == CHECK_IN["answers"]
@@ -256,60 +256,59 @@ def test_upload_responses_saves_answers_and_their_hour(client, db, sign_in, pati
 def test_response_without_an_hour_is_kept(client, db, sign_in, patient_user):
     """An app that doesn't send the hour yet: kept, but not matched with predictions."""
     enrolled_parkinsons_patient(client, db, sign_in, patient_user)
-    item = {key: value for key, value in CHECK_IN.items() if key != "period_start"}
+    body = {key: value for key, value in CHECK_IN.items() if key != "period_start"}
 
-    assert send_check_ins(client, item).json() == {"accepted": 1, "rejected": []}
+    assert send_check_in(client, body).status_code == 201
     saved = db.scalars(select(QuestionnaireResponse)).one()
     assert (saved.period_start, saved.period_end) == (None, None)
 
 
-@pytest.mark.parametrize("change, code", [
-    ({"pack_id": "hypertension"}, "UNKNOWN_PACK"),
-    ({"answered_at": None}, "MISSING_FIELD"),
-    ({"answers": {}}, "MISSING_FIELD"),
-    ({"answers": {"blood_sugar": "No"}}, "BAD_ANSWER"),  # not a question in the pack
-    ({"answers": {"tremor": "Very bad"}}, "BAD_ANSWER"),  # not one of the options
-    ({"answers": {"fall": True}}, "BAD_ANSWER"),  # the app sends the option text
-    ({"period_start": "yesterday"}, "BAD_PERIOD"),
-    ({"period_start": "2026-11-14T16:00:00Z"}, "BAD_PERIOD"),  # after it was answered
-    ({"period_start": "2026-11-14T14:20:00Z"}, "NOT_ON_THE_HOUR"),
-    ({"period_start": "2026-11-14T14:00:03Z"}, "NOT_ON_THE_HOUR"),
+@pytest.mark.parametrize("change", [
+    {"condition": "hypertension"},  # not one of the patient's conditions
+    {"answered_at": None},
+    {"answers": {}},
+    {"answers": {"blood_sugar": "No"}},  # not a question in the pack
+    {"answers": {"tremor": "Very bad"}},  # not one of the options
+    {"answers": {"fall": True}},  # the app sends the option text
+    {"period_start": "yesterday"},
+    {"period_start": "2026-11-14T16:00:00Z"},  # after it was answered
+    {"period_start": "2026-11-14T14:20:00Z"},  # not on the hour
+    {"period_start": "2026-11-14T14:00:03Z"},
 ])
-def test_bad_response_rejected_and_others_kept(client, db, sign_in, patient_user, change, code):
+def test_bad_response_rejected(client, db, sign_in, patient_user, change):
     enrolled_parkinsons_patient(client, db, sign_in, patient_user)
-    bad = {**CHECK_IN, "client_id": "checkin-2", **change}
 
-    response = send_check_ins(client, CHECK_IN, bad)
+    response = send_check_in(client, {**CHECK_IN, **change})
 
-    assert response.status_code == 201
-    assert response.json() == {"accepted": 1, "rejected": [{"index": 1, "client_id": "checkin-2", "code": code}]}
-    assert db.scalar(select(func.count(QuestionnaireResponse.id))) == 1
+    assert response.status_code == 422
+    assert db.scalars(select(QuestionnaireResponse)).all() == []
 
 
 def test_hour_in_another_time_zone_is_read_as_utc(client, db, sign_in, patient_user):
     enrolled_parkinsons_patient(client, db, sign_in, patient_user)
 
-    send_check_ins(client, {**CHECK_IN, "period_start": "2026-11-14T09:00:00-05:00"})
+    send_check_in(client, {**CHECK_IN, "period_start": "2026-11-14T09:00:00-05:00"})
 
     saved = db.scalars(select(QuestionnaireResponse)).one()
     assert as_utc(saved.period_start) == datetime(2026, 11, 14, 14, tzinfo=UTC)
 
 
-def test_number_answers_checked_against_min_and_max(client, db, sign_in, patient_user):
+@pytest.mark.parametrize("answers, status_code", [
+    ({"breathless": 2, "meds_taken": "Yes"}, 201),
+    ({"breathless": 5}, 422),  # over the max
+    ({"breathless": True}, 422),
+    ({"breathless": float("nan")}, 422),
+])
+def test_number_answers_checked(client, db, sign_in, patient_user, answers, status_code):
     patient, code = make_patient(db, conditions=["heart_failure"])
     sign_in(patient_user)
     client.post("/v1/enroll", json={"code": code})
-    item = {**CHECK_IN, "pack_id": "heart_failure", "period_start": None}
+    body = {**CHECK_IN, "condition": "heart_failure", "period_start": None, "answers": answers}
 
-    response = send_check_ins(
-        client,
-        {**item, "client_id": "a", "answers": {"breathless": 2, "meds_taken": "Yes"}},
-        {**item, "client_id": "b", "answers": {"breathless": 5}},
-        {**item, "client_id": "c", "answers": {"breathless": True}},
-    )
+    # httpx won't write NaN, but Python's json does, as a phone could
+    response = client.post("/v1/me/responses", content=json.dumps(body), headers={"content-type": "application/json"})
 
-    assert response.json()["accepted"] == 1
-    assert [r["client_id"] for r in response.json()["rejected"]] == ["b", "c"]
+    assert response.status_code == status_code
 
 
 FALL = {**CHECK_IN, "answers": {"tremor": "Slight", "fall": "Yes"}}
@@ -318,7 +317,7 @@ FALL = {**CHECK_IN, "answers": {"tremor": "Slight", "fall": "Yes"}}
 def test_fall_in_a_check_in_opens_an_alert(client, db, sign_in, patient_user):
     patient = enrolled_parkinsons_patient(client, db, sign_in, patient_user)
 
-    response = send_check_ins(client, FALL)
+    response = send_check_in(client, FALL)
 
     assert response.status_code == 201
     alert = db.scalars(select(Alert)).one()
@@ -330,7 +329,8 @@ def test_fall_in_a_check_in_opens_an_alert(client, db, sign_in, patient_user):
 def test_check_in_without_a_fall_opens_no_alert(client, db, sign_in, patient_user):
     enrolled_parkinsons_patient(client, db, sign_in, patient_user)
 
-    send_check_ins(client, CHECK_IN, {**CHECK_IN, "client_id": "checkin-2", "answers": {"tremor": "Severe"}})
+    send_check_in(client)
+    send_check_in(client, {**CHECK_IN, "client_id": "checkin-2", "answers": {"tremor": "Severe"}})
 
     assert db.scalars(select(Alert)).all() == []
 
@@ -338,8 +338,8 @@ def test_check_in_without_a_fall_opens_no_alert(client, db, sign_in, patient_use
 def test_check_in_sent_twice_opens_one_alert(client, db, sign_in, patient_user):
     enrolled_parkinsons_patient(client, db, sign_in, patient_user)
 
-    send_check_ins(client, FALL)
-    send_check_ins(client, FALL, FALL)
+    send_check_in(client, FALL)
+    send_check_in(client, FALL)
 
     assert db.scalar(select(func.count()).select_from(Alert)) == 1
 
@@ -716,11 +716,11 @@ def test_stop_sharing_ends_monitoring(client, db, sign_in, patient_user):
 def test_same_response_sent_twice_is_stored_once(client, db, sign_in, patient_user):
     enrolled(client, db, sign_in, patient_user)
 
-    send_check_ins(client, CHECK_IN)
-    again = send_check_ins(client, CHECK_IN, CHECK_IN)
+    first = send_check_in(client)
+    again = send_check_in(client)
 
     assert again.status_code == 201
-    assert again.json() == {"accepted": 2, "rejected": []}
+    assert again.json()["id"] == first.json()["id"]
     assert db.scalar(select(func.count(QuestionnaireResponse.id))) == 1
 
 
@@ -860,12 +860,7 @@ def test_prediction_hour_must_be_on_the_hour(client, db, sign_in, patient_user):
     assert db.scalars(select(Prediction)).all() == []
 
 
-HEART_CHECK_IN = {"client_id": "c1", "pack_id": "heart_failure", "answered_at": "2026-11-14T20:00:00Z",
-                  "answers": {"breathless": 1}}
-
-
 @pytest.mark.parametrize("batch, good, bad", [
-    ("responses", HEART_CHECK_IN, {**HEART_CHECK_IN, "client_id": "c2", "answers": {"breathless": float("nan")}}),
     ("readings", READINGS[6], {**READINGS[6], "client_id": "r8", "value": float("nan")}),
     ("predictions", PREDICTION, {**PREDICTION, "client_id": "p2", "inputs": [float("inf")] * 7}),
 ])

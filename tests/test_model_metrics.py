@@ -283,10 +283,10 @@ def test_check_in_and_prediction_sent_by_the_app_are_matched(client, db, sign_in
         "client_id": "p1", "model_id": MODEL, "pack_id": "parkinsons", "made_at": "2026-11-14T15:10:00Z",
         "hour_start": hour, "inputs": INPUTS, "output": [0.9], "latency_ms": 3,
     }]})
-    client.post("/v1/me/responses", json={"responses": [{
-        "client_id": "c1", "pack_id": "parkinsons", "answered_at": "2026-11-14T15:20:00Z",
+    client.post("/v1/me/responses", json={
+        "client_id": "c1", "condition": "parkinsons", "answered_at": "2026-11-14T15:20:00Z",
         "period_start": hour, "answers": {"kinesia": OFF},
-    }]})
+    })
 
     found = metrics(db)
 

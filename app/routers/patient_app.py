@@ -66,6 +66,7 @@ from app.schemas import (
     RequestCreate,
     RequestCreated,
     RequestList,
+    ResponseSaved,
     ResponseUpload,
     StopSharingRequest,
     UploadResult,
@@ -233,71 +234,82 @@ def on_the_hour(moment: datetime) -> bool:
 @router.post(
     "/me/responses",
     status_code=status.HTTP_201_CREATED,
-    response_model=UploadResult,
-    responses=PATIENT_ERRORS,
+    response_model=ResponseSaved,
+    responses={
+        **PATIENT_ERRORS,
+        422: {"description": "Not one of this patient's conditions, answers that don't fit the pack, NaN or "
+                             "Infinity in them, or a period_start after answered_at or not on the hour"},
+    },
 )
 def upload_responses(
     body: ResponseUpload,
     enrollment: Enrollment = Depends(current_enrollment),
     db: Session = Depends(get_db),
 ):
-    """Save check-in answers, one item per pack, at most 50 per call.
+    """Save the patient's answers to one condition's check-in questions.
 
-    pack_id is one of the patient's conditions, and the answers are checked
-    against that pack. A pack that asks about one hour has period_start, the
-    UTC hour the answers describe (14:00 for 14:00 to 15:00). Items for another
-    condition (UNKNOWN_PACK), without answered_at or answers (MISSING_FIELD),
-    with answers that don't fit the pack (BAD_ANSWER), with a period_start
-    that is unreadable, after answered_at (BAD_PERIOD) or not on the hour
-    (NOT_ON_THE_HOUR), or with NaN or Infinity in them (BAD_NUMBER) are listed
-    in rejected. Answers that set off one of the pack's safety rules (a fall)
-    open an alert for the care team."""
+    A pack that asks about one hour has period_start, the UTC hour the answers
+    describe (14:00 for 14:00 to 15:00), so they can be matched with that
+    hour's prediction. The same client_id sent again answers with the first
+    check-in. Answers that set off one of the pack's safety rules (a fall)
+    open an alert for the care team, once."""
+    if body.condition not in enrollment.patient.conditions:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT, "This patient isn't monitored for that condition."
+        )
 
-    def check_response(item: dict) -> tuple[str | None, dict]:
-        condition = item.get("pack_id")
-        if condition not in enrollment.patient.conditions:
-            return "UNKNOWN_PACK", {}
-        answered_at = parse_time(item.get("answered_at"))
-        answers = item.get("answers")
-        if answered_at is None or not isinstance(answers, dict) or not answers:
-            return "MISSING_FIELD", {}
-        pack = load_pack(condition)
-        if check_answers(pack, answers):
-            return "BAD_ANSWER", {}
-        period_start = None
-        if item.get("period_start") is not None:
-            period_start = parse_time(item["period_start"])
-            if period_start is None or period_start > answered_at:
-                return "BAD_PERIOD", {}
-            if not on_the_hour(period_start):
-                return "NOT_ON_THE_HOUR", {}
-        return None, {
-            "condition": condition,
-            "pack_version": pack["version"],
-            "answered_at": answered_at,
-            "period_start": period_start,
-            "period_end": period_start + timedelta(hours=1) if period_start else None,
-        }
+    # JSON reads NaN and Infinity, but the database's JSON columns can't store them
+    if has_bad_number(body.answers):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Answers can't be NaN or Infinity.")
+    pack = load_pack(body.condition)
+    problem = check_answers(pack, body.answers)
+    if problem:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, problem)
 
-    def make_row(item, client_id, fields):
-        trigger = item.get("trigger")
-        # Only called for answers not stored before, so a resent fall opens one alert
-        for rule in fired_rules(load_pack(fields["condition"]), item["answers"]):
+    answered_at = as_utc(body.answered_at)
+    period_start = as_utc(body.period_start) if body.period_start else None
+    if period_start is not None and period_start > answered_at:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "period_start is after answered_at.")
+    if period_start is not None and not on_the_hour(period_start):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "period_start must be on the hour, like 14:00.")
+
+    def earlier():
+        return db.scalar(
+            select(QuestionnaireResponse).where(
+                QuestionnaireResponse.patient_id == enrollment.patient_id,
+                QuestionnaireResponse.client_id == body.client_id,
+            )
+        )
+
+    # Sent before and its answer lost: give the first answer again, and open no second alert
+    saved = earlier() if body.client_id else None
+    if saved is None:
+        saved = QuestionnaireResponse(
+            patient_id=enrollment.patient_id,
+            client_id=body.client_id,
+            condition=body.condition,
+            pack_version=pack["version"],
+            answers=body.answers,
+            trigger=body.trigger,
+            answered_at=answered_at,
+            period_start=period_start,
+            period_end=period_start + timedelta(hours=1) if period_start else None,
+        )
+        db.add(saved)
+        for rule in fired_rules(pack, body.answers):
             db.add(Alert(
                 patient_id=enrollment.patient_id,
                 kind="safety_rule",
                 rule_id=rule.get("id"),
                 reason=f"Check-in: {rule['when']}",
             ))
-        return QuestionnaireResponse(
-            patient_id=enrollment.patient_id,
-            client_id=client_id,
-            answers=item["answers"],
-            trigger=trigger[:30] if isinstance(trigger, str) else None,
-            **fields,
-        )
-
-    return store_batch(db, QuestionnaireResponse, enrollment.patient_id, body.responses, check_response, make_row)
+        try:
+            db.commit()
+        except IntegrityError:
+            # The same check-in arrived twice at once; the other call stored it
+            db.rollback()
+            saved = earlier()
+    return ResponseSaved(id=saved.id, condition=saved.condition, pack_version=saved.pack_version)
 
 
 @router.post(

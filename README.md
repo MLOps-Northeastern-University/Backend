@@ -166,7 +166,7 @@ Every request except `/healthz` sends `Authorization: Bearer <Firebase ID token>
 | `POST /v1/me/push-token` | Patient app | Saves the phone's push notification token |
 | `GET /v1/me/care-plan` | Patient app | The patient's conditions, condition packs, medicines, care team, appointments, and settings |
 | `POST /v1/me/recordings` | Patient app | Saves one watch movement task (accelerometer samples) |
-| `POST /v1/me/responses` | Patient app | Saves check-in answers, one item per pack, with the hour they describe (`period_start`) |
+| `POST /v1/me/responses` | Patient app | Saves one condition's check-in answers, with the hour they describe (`period_start`) |
 | `POST /v1/me/doses` | Patient app | Saves when the patient took each medicine |
 | `POST /v1/me/readings` | Patient app | Saves health readings (steps, heart rate, sleep, glucose, blood pressure, weight, ...), up to 500 per call, and lists the ones it rejected |
 | `POST /v1/me/predictions` | Patient app | Saves results of the model on the phone, up to 500 per call |
