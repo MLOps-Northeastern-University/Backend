@@ -151,6 +151,8 @@ Copy `.env.example` to `.env` and fill in local values. Never commit real secret
 
 For local development you also need the Firebase service account key, saved in this folder as `firebase-service-account.json`. It is gitignored. On Cloud Run no key file is used.
 
+`CORS_ORIGINS` lists the web addresses whose pages may call the API from a browser, which is the care portal. Locally that's `["http://localhost:5173"]`, Careportal's development server. On Cloud Run, set it to the deployed portal's address. Write each address as a scheme and host, with a port if it has one, and no path or trailing slash, because the browser sends exactly that. The API won't start with `"*"` or a malformed address. Left empty, no web page can call the API, and the phone works either way since it isn't a browser.
+
 ## API
 
 The API spec is generated from the code and is the contract the app and portal are built against. Change it only through a reviewed PR. While the API runs, the full spec is at `/docs`.
@@ -228,6 +230,7 @@ Newest first. One row per merged PR.
 
 | Date | Who | What changed | PR |
 |---|---|---|---|
+| 2026-11-09 | Sam Selvaraj | Added browser access for the care portal (`CORS_ORIGINS`): only the listed addresses, checked at startup, no cookies | — |
 | 2026-10-25 | Ayush Varma | Added screenshots of a real phone run (`docs/screenshots/`) and README steps for testing the app against a local API | - |
 | 2026-10-25 | Ayush Varma | Added tests for every new patient app call (own data only, repeated `client_id`) and for the `/dev` forms | - |
 | 2026-10-25 | Ayush Varma | Added the local `/dev` page (`DEV_TOOLS`): every patient with their code and status, what each phone sent, and forms to send care team, appointments, messages, labs, prescriptions, request answers, watch settings, and the phone model | - |

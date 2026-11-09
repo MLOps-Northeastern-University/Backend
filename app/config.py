@@ -1,3 +1,6 @@
+from urllib.parse import urlsplit
+
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -32,6 +35,13 @@ class Settings(BaseSettings):
     # In .env, write it as a list: STAFF_EMAIL_DOMAINS=["mednova-hospital.org"]
     staff_email_domains: list[str] = ["mednova-hospital.org"]
 
+    # Web addresses whose pages may call the API from a browser: the care portal.
+    # Empty means no browser page can, which is right for a phone-only setup.
+    # Each is a scheme and host, with a port if needed, and no path or trailing
+    # slash: the browser sends exactly that and it must match exactly.
+    # In .env, write it as a list: CORS_ORIGINS=["http://localhost:5173"]
+    cors_origins: list[str] = []
+
     # The watch counts as off the wrist after this many minutes of near-total
     # stillness (every second under 0.01 g of movement). Long, so sleep still
     # counts as worn. scripts/compute_wrist_hours.py applies a change to stored hours.
@@ -47,6 +57,29 @@ class Settings(BaseSettings):
     dev_tools: bool = False
 
     model_config = SettingsConfigDict(env_file=".env")
+
+    @field_validator("cors_origins")
+    @classmethod
+    def check_cors_origins(cls, origins: list[str]) -> list[str]:
+        """Stop the API from starting with an address the browser would never
+        match, or with "*", which would let any website call it."""
+        for origin in origins:
+            if origin == "*":
+                raise ValueError('CORS_ORIGINS can\'t be "*". List the care portal\'s addresses.')
+            parts = urlsplit(origin)
+            if (
+                parts.scheme not in ("http", "https")
+                or not parts.hostname
+                or parts.path
+                or parts.query
+                or parts.fragment
+                or parts.username
+            ):
+                raise ValueError(
+                    f"CORS_ORIGINS entry {origin!r} must be a scheme and host only, "
+                    'like "https://portal.example.org" or "http://localhost:5173".'
+                )
+        return origins
 
 
 settings = Settings()

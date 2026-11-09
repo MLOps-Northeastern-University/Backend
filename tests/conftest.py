@@ -20,6 +20,8 @@ if not test_database_url:
     )
 os.environ["DATABASE_URL"] = test_database_url
 os.environ.setdefault("SECRET_KEY", "test-only-secret-key")
+# The care portal's local address, so tests/test_cors.py can check the browser rules
+os.environ["CORS_ORIGINS"] = '["http://localhost:5173"]'
 
 from fastapi.testclient import TestClient
 
