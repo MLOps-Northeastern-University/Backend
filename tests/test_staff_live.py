@@ -1,0 +1,172 @@
+"""The care portal's live view of the phone (app/routers/staff_live.py), driven
+end to end with DEV_AUTH tokens: a staff member and a phone take turns, as
+scripts/simulate_stream.py does."""
+from datetime import UTC, datetime, timedelta
+
+import pytest
+
+from app.config import settings
+
+STAFF = {"Authorization": "Bearer dev-staff:dr.rivera@mednova-hospital.org"}
+NURSE = {"Authorization": "Bearer dev-staff:nurse.kim@mednova-hospital.org"}
+PHONE = {"Authorization": "Bearer dev-phone-1"}
+NEW_PATIENT = {
+    "full_name": "Maria Alvarez",
+    "phone": "+1 555 0100",
+    "age": 68,
+    "sex": "female",
+    "conditions": ["parkinsons"],
+    "monitoring_days": 30,
+}
+
+
+@pytest.fixture(autouse=True)
+def dev_auth_on(monkeypatch):
+    monkeypatch.setattr(settings, "dev_auth", True)
+
+
+def enrolled_patient(client) -> str:
+    created = client.post("/v1/staff/patients", json=NEW_PATIENT, headers=STAFF).json()
+    assert client.post("/v1/enroll", json={"code": created["one_time_code"]}, headers=PHONE).status_code == 200
+    return created["patient_id"]
+
+
+def test_dev_staff_token_signs_in_with_a_role_from_the_email(client):
+    assert client.get("/v1/staff/patients", headers=STAFF).status_code == 200
+    assert client.get("/v1/staff/patients", headers=NURSE).status_code == 200
+    admin = {"Authorization": "Bearer dev-staff:admin.lee@mednova-hospital.org"}
+    assert client.get("/v1/staff/patients", headers=admin).status_code == 403
+    gmail = {"Authorization": "Bearer dev-staff:someone@gmail.com"}
+    assert client.get("/v1/staff/patients", headers=gmail).status_code == 403
+
+
+def test_dev_staff_token_refused_when_dev_auth_is_off(client, monkeypatch):
+    monkeypatch.setattr(settings, "dev_auth", False)
+    from app import auth
+    from app.firebase import NOT_SIGNED_IN
+
+    def firebase_says_no(token):
+        raise NOT_SIGNED_IN
+
+    monkeypatch.setattr(auth, "verify_firebase_token", firebase_says_no)
+    assert client.get("/v1/staff/patients", headers=STAFF).status_code == 401
+
+
+def test_staff_message_reaches_the_phone_and_the_patients_request_reaches_the_inbox(client):
+    patient_id = enrolled_patient(client)
+
+    sent = client.post(f"/v1/staff/patients/{patient_id}/messages", json={"body": " How are the mornings? "}, headers=STAFF)
+    assert sent.status_code == 201
+    assert sent.json()["sender"] == "staff" and sent.json()["body"] == "How are the mornings?"
+
+    on_phone = client.get("/v1/me/messages", headers=PHONE).json()["messages"]
+    assert [m["body"] for m in on_phone] == ["How are the mornings?"]
+    assert on_phone[0]["title"] == "Message from Dr Rivera"
+
+    asked = client.post(
+        "/v1/me/requests",
+        json={"client_id": "req-1", "type": "call_back", "reason": "Stiff until 10 am"},
+        headers=PHONE,
+    )
+    assert asked.status_code in (200, 201)
+
+    inbox = client.get("/v1/staff/inbox", headers=STAFF).json()["conversations"]
+    assert inbox[0]["patient_id"] == patient_id
+    assert inbox[0]["unread_count"] == 1
+    assert inbox[0]["last_message"]["sender"] == "patient"
+    assert inbox[0]["last_message"]["body"] == "Call back request: Stiff until 10 am"
+
+    thread = client.get(f"/v1/staff/patients/{patient_id}/messages", headers=STAFF).json()
+    assert thread["can_message"] is True
+    assert [m["sender"] for m in thread["messages"]] == ["staff", "patient"]
+
+    assert client.post(f"/v1/staff/patients/{patient_id}/messages/read", headers=STAFF).json() == {"unread_count": 0}
+    assert client.get("/v1/staff/inbox", headers=STAFF).json()["conversations"][0]["unread_count"] == 0
+
+
+def test_check_in_request_is_answered_by_the_next_check_in(client):
+    patient_id = enrolled_patient(client)
+
+    asked = client.post(f"/v1/staff/patients/{patient_id}/check-in-requests", headers=STAFF)
+    assert asked.status_code == 201
+    assert asked.json()["kind"] == "check_in_request" and asked.json()["answered_at"] is None
+    # Only one waiting at a time
+    assert client.post(f"/v1/staff/patients/{patient_id}/check-in-requests", headers=STAFF).status_code == 409
+
+    phone_messages = client.get("/v1/me/messages", headers=PHONE).json()["messages"]
+    assert phone_messages[-1]["type"] == "checkin_request"
+    assert phone_messages[-1]["action"] == {"open": "checkin"}
+
+    now = datetime.now(UTC)
+    hour = now.replace(minute=0, second=0, microsecond=0) - timedelta(hours=1)
+    client.post("/v1/me/responses", headers=PHONE, json={
+        "client_id": "c1", "condition": "parkinsons", "answered_at": now.isoformat(),
+        "period_start": hour.isoformat(), "trigger": "care_team_request",
+        "answers": {"kinesia": "Good", "tremor": "None", "fall": "No"},
+    })
+
+    thread = client.get(f"/v1/staff/patients/{patient_id}/messages", headers=STAFF).json()
+    assert thread["messages"][-1]["answered_at"] is not None
+
+
+def test_cannot_message_a_patient_who_has_not_enrolled(client):
+    patient_id = client.post("/v1/staff/patients", json=NEW_PATIENT, headers=STAFF).json()["patient_id"]
+    assert client.get(f"/v1/staff/patients/{patient_id}/messages", headers=STAFF).json()["can_message"] is False
+    assert client.post(f"/v1/staff/patients/{patient_id}/messages", json={"body": "hi"}, headers=STAFF).status_code == 409
+
+
+def test_monitoring_shows_what_the_phone_sent(client):
+    patient_id = enrolled_patient(client)
+    client.put(
+        f"/v1/staff/patients/{patient_id}/prescription",
+        json={"medicines": [{"name": "Levodopa/Carbidopa", "dose": "25/100 mg", "times": ["00:00"]}]},
+        headers=STAFF,
+    )
+    medicine_id = client.get("/v1/me/care-plan", headers=PHONE).json()["prescriptions"][0]["id"]
+
+    empty = client.get(f"/v1/staff/patients/{patient_id}/monitoring/summary", headers=STAFF).json()
+    assert empty["last_synced_at"] is None and empty["off_hours_per_day"] is None
+
+    now = datetime.now(UTC)
+    hour = now.replace(minute=0, second=0, microsecond=0) - timedelta(hours=1)
+    client.post("/v1/me/predictions", headers=PHONE, json={"predictions": [
+        {"client_id": "p1", "model_id": "parkinsons-risk-demo-v2", "pack_id": "parkinsons",
+         "made_at": now.isoformat(), "hour_start": hour.isoformat(), "output": [0.9]},
+    ]})
+    client.post("/v1/me/doses", headers=PHONE, json={"doses": [
+        {"medicine_id": medicine_id, "client_id": "d1", "taken_at": now.isoformat()},
+    ]})
+
+    summary = client.get(f"/v1/staff/patients/{patient_id}/monitoring/summary", headers=STAFF).json()
+    assert summary["last_synced_at"] is not None
+    assert summary["timezone"] == "America/New_York"
+    assert summary["first_day"] is not None
+
+    from zoneinfo import ZoneInfo
+
+    day = hour.astimezone(ZoneInfo("America/New_York")).date().isoformat()
+    timeline = client.get(f"/v1/staff/patients/{patient_id}/monitoring/days/{day}", headers=STAFF).json()
+    assert timeline["interval_minutes"] == 60
+    assert timeline["off_threshold"] == 2.0
+    assert timeline["symptoms"][0]["tremor"] == pytest.approx(3.6)
+    assert any(d["taken_at"] for d in timeline["doses"])
+
+    trend = client.get(f"/v1/staff/patients/{patient_id}/monitoring/trend", headers=STAFF).json()
+    assert trend["days"][-1]["day"] == day
+
+
+def test_unknown_patient_is_404(client):
+    missing = "00000000-0000-0000-0000-000000000000"
+    for path in ("messages", "monitoring/summary", "monitoring/trend", "monitoring/days/2026-11-09"):
+        assert client.get(f"/v1/staff/patients/{missing}/{path}", headers=STAFF).status_code == 404
+
+
+def test_care_portal_dev_server_may_call_the_api_from_a_browser(client):
+    response = client.options("/v1/staff/inbox", headers={
+        "Origin": "http://localhost:5173",
+        "Access-Control-Request-Method": "GET",
+        "Access-Control-Request-Headers": "authorization",
+    })
+    assert response.headers["access-control-allow-origin"] == "http://localhost:5173"
+    other = client.options("/v1/staff/inbox", headers={"Origin": "https://evil.example", "Access-Control-Request-Method": "GET"})
+    assert "access-control-allow-origin" not in other.headers

@@ -46,6 +46,11 @@ class Settings(BaseSettings):
     # phone sent and can send things back. It has no sign-in.
     dev_tools: bool = False
 
+    # Web pages allowed to call the API from a browser: the care portal. The
+    # portal's dev server by default; on Cloud Run, the portal's real address.
+    # In .env, write it as a list: CORS_ORIGINS=["https://portal.example.org"]
+    cors_origins: list[str] = ["http://localhost:5173", "http://127.0.0.1:5173"]
+
     model_config = SettingsConfigDict(env_file=".env")
 
 
