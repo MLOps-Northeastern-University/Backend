@@ -13,6 +13,25 @@ bearer = HTTPBearer(auto_error=False)
 # Firebase accounts marked with one of these roles can use the care portal
 STAFF_ROLES = {"nurse", "doctor"}
 
+# Laptop testing only (DEV_AUTH): "dev-staff:<email>" signs in as a care team
+# member with that email, so the care portal can use a local API before the
+# team's Firebase project is set up. The role comes from the email's first
+# word: nurse.* is a nurse, admin.* an admin, anything else a doctor.
+DEV_STAFF_PREFIX = "dev-staff:"
+
+
+def dev_staff_user(token: str) -> dict:
+    email = token.removeprefix(DEV_STAFF_PREFIX).strip().lower()
+    local = email.split("@", 1)[0]
+    role = next((r for r in ("nurse", "admin") if local.startswith(r)), "doctor")
+    return {
+        "uid": token[:128],
+        "email": email,
+        "name": local.replace(".", " ").title() or "Dev staff",
+        "role": role,
+        "firebase": {"sign_in_provider": "password"},
+    }
+
 
 def firebase_user(
     creds: HTTPAuthorizationCredentials | None = Depends(bearer),
@@ -20,6 +39,8 @@ def firebase_user(
     """Check 1: is this person signed in to Firebase (Google, email, ...)?"""
     if creds is None:
         raise NOT_SIGNED_IN
+    if settings.dev_auth and creds.credentials.startswith(DEV_STAFF_PREFIX):
+        return dev_staff_user(creds.credentials)
     if settings.dev_auth and creds.credentials.startswith("dev-"):
         # Laptop testing only (DEV_AUTH): the token itself is the account id
         return {"uid": creds.credentials, "firebase": {"sign_in_provider": "anonymous"}}
