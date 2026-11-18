@@ -120,18 +120,32 @@ def number(value) -> float | None:
 
 
 def off_risk(prediction: Prediction) -> float | None:
+    """The hour's OFF risk. The phone's model gives one number. The server's (app/scoring/) gives
+    P(OFF | awake) and P(asleep), so its risk is P(OFF and awake) = P(OFF | awake) x (1 - P(asleep)):
+    an hour the model thinks asleep never counts as OFF."""
     output = prediction.output
+    if prediction.source == "server":
+        if not isinstance(output, dict) or number(output.get("p_off")) is None:
+            return None              # an hour with no worn window
+        return number(output["p_off"]) * (1 - (number(output.get("p_asleep")) or 0.0))
     return number(output[0]) if isinstance(output, list) and output else None
+
+
+def answer_score(response: QuestionnaireResponse, question_id: str) -> int | None:
+    """A check-in's answer to one question as the pack scores it: kinesia -3 to 3 (Asleep has
+    none), tremor 0 to 2. None when it wasn't asked, wasn't answered, or has no score."""
+    question = next((q for q in load_pack(response.condition)["questionnaire"]["questions"]
+                     if q["id"] == question_id), None)
+    answer = response.answers.get(question_id)
+    if question is None or "scores" not in question or answer not in question.get("options", []):
+        return None
+    return question["scores"][question["options"].index(answer)]
 
 
 def kinesia_score(response: QuestionnaireResponse) -> int | None:
     """The check-in's kinesia answer as the pack scores it (-3 to 3). None when
     it wasn't asked, wasn't answered, or was Asleep."""
-    question = next((q for q in load_pack(response.condition)["questionnaire"]["questions"] if q["id"] == "kinesia"), None)
-    answer = response.answers.get("kinesia")
-    if question is None or "scores" not in question or answer not in question.get("options", []):
-        return None
-    return question["scores"][question["options"].index(answer)]
+    return answer_score(response, "kinesia")
 
 
 def newest_per_hour(predictions: list[Prediction]) -> list[Prediction]:
@@ -146,12 +160,12 @@ def newest_per_hour(predictions: list[Prediction]) -> list[Prediction]:
 
 
 def phone_predictions(db: Session, start: datetime, end: datetime) -> dict[str, list[Prediction]]:
-    """What the phones scored from start to end, by model. A prediction's time
-    is its hour's, or when it was made."""
+    """What the models scored from start to end, by model: the phones' and the server's (each model
+    has its own model_id). A prediction's time is its hour's, or when it was made."""
     when = func.coalesce(Prediction.hour_start, Prediction.made_at, Prediction.received_at)
     by_model = defaultdict(list)
     for p in newest_per_hour(db.scalars(
-        select(Prediction).where(Prediction.source == "phone", when >= start, when < end)
+        select(Prediction).where(Prediction.source.in_(("phone", "server")), when >= start, when < end)
     ).all()):
         by_model[p.model_id].append(p)
     return by_model

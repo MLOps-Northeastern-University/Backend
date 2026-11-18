@@ -214,6 +214,40 @@ For local development you also need the Firebase service account key, saved in t
 
 `CORS_ORIGINS` lists the web addresses whose pages may call the API from a browser, which is the care portal. Locally that's `["http://localhost:5173"]`, Careportal's development server. On Cloud Run, set it to the deployed portal's address. Write each address as a scheme and host, with a port if it has one, and no path or trailing slash, because the browser sends exactly that. The API won't start with `"*"` or a malformed address. Left empty, no web page can call the API, and the phone works either way since it isn't a browser.
 
+## Scoring with the released model
+
+The server scores each Parkinson's patient's hours with the model the MLModel pipeline released, so the care portal's OFF hours are the real model's (`app/scoring/`). A new release is picked up with no change here: the Backend scores with whatever version the registry's `active.json` names.
+
+**Any model family fits.** A saved model lists the inputs it needs (`windows`, `events`, `patients`, `features`), and the Backend builds those from this database the way the data pipeline built them for training, with the pipelines' own code from the MLModel repo (`MLMODEL_DIR`), never a copy:
+
+| Input | From | How |
+|---|---|---|
+| `windows` | the watch's chunks | cut into 10-s windows at 30 Hz by `data_pipeline.sensor`, worn or not, oriented per wear bout, and mirrored as in training |
+| `events` | logged doses, check-ins | each dose's LEDD from the data pipeline's table (MedNOVA's drug names: `names: mednova` in `ledd.yaml`); check-ins scored as the diary is |
+| `patients` | the patient record | the more affected side and DBS (`PATCH /v1/staff/patients/{id}`) |
+| `features` | `wrist_hours` | the 7 hourly features, computed as each chunk arrives |
+
+Where live data differs from training: there's no skin temperature, so the watch's own wear signal (each chunk's `worn_minutes`) stands in for the diary's worn flag; there's no diary, so a wear bout's orientation is judged on all its worn windows. A patient whose record lacks what the model needs is skipped and listed.
+
+```bash
+pip install torch==2.12.1 --index-url https://download.pytorch.org/whl/cpu
+pip install -r requirements-scoring.txt
+python -m scripts.score_hours        # hourly: every patient's ended hours not scored yet
+python -m scripts.check_drift        # nightly: prediction drift, and a retrain request when due
+```
+
+Each hour is scored with the 7 days before it (the patient baseline compares the patient with their own last week), and stored as a prediction with `source` `server`: P(OFF) if awake, P(asleep), P(any tremor) and every class's probability. The portal's OFF risk for an hour is P(OFF and awake), the server's where the hour has one, else the phone's.
+
+**Drift.** Each night, the P(OFF) the server gave every worn hour is compared with how often the model said each P(OFF) band in training (the bundle's `stats.json` `prediction_reference`), as a PSI, stored as the night's `psi_p_off`. Over 0.25 for 3 nights in a row, each with 5+ patients and 200+ hours, a report goes to `DRIFT_REPORTS`; MLModel's drift workflow opens a GitHub issue from it, and retrains if nobody closes it within 24 hours. The Backend holds no GitHub credential.
+
+| Setting | Default | What |
+|---|---|---|
+| `MLMODEL_DIR` | `../MLModel` | the MLModel checkout (`/opt/mlmodel` in the image) |
+| `MODEL_REGISTRY`, `MODEL_FAMILY` | `gs://team17-mlops-neu-models`, `parkinsons-risk` | where the releases are |
+| `HARNET_DIR` | `gs://team17-mlops-neu-training-data/harnet10` | harnet10's weights, never in git or the image (its licence) |
+| `SCORING_CACHE_DIR` | `.scoring-cache` | the bundle, harnet10 and its feature cache on this machine |
+| `DRIFT_REPORTS` | `gs://team17-mlops-neu-training-data/drift` | where a drift report goes |
+
 ## API
 
 The API spec is generated from the code and is the contract the app and portal are built against. Change it only through a reviewed PR. While the API runs, the full spec is at `/docs`.

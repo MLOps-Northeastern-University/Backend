@@ -47,6 +47,30 @@ class Settings(BaseSettings):
     # counts as worn. scripts/compute_wrist_hours.py applies a change to stored hours.
     wrist_nonwear_minutes: int = 60
 
+    # ---- scoring with the released model (app/scoring/) ----
+    # The MLModel repo's checkout: the Backend scores with its pipelines' own code (model_pipeline
+    # and data_pipeline), so a model scores exactly as it was trained. /opt/mlmodel in the Docker
+    # image; on a laptop, the checkout next to this one.
+    mlmodel_dir: str = "../MLModel"
+    # The model registry (a folder, or gs://bucket: the model pipeline's MODEL_REGISTRY) and the
+    # model family. The Backend scores with the version its active.json names.
+    model_registry: str = "gs://team17-mlops-neu-models"
+    model_family: str = "parkinsons-risk"
+    # harnet10's weights (a folder or gs:// path): never in git or the image, under its licence.
+    harnet_dir: str = "gs://team17-mlops-neu-training-data/harnet10"
+    # Where this machine keeps the bundle, harnet10 and harnet10's feature cache.
+    scoring_cache_dir: str = ".scoring-cache"
+    # Days of history before each scored hour: the patient baseline compares the patient with
+    # their own last 7 days.
+    scoring_history_days: int = 7
+    # How far back to look for hours not scored yet, and how long after an hour ends to wait for
+    # its last chunks before scoring it.
+    scoring_lookback_hours: int = 48
+    scoring_grace_minutes: int = 15
+    # Where the nightly drift check writes a report when a retrain is due (a folder or gs:// path).
+    # MLModel's drift workflow turns each into a GitHub issue (24 h to reject, then it retrains).
+    drift_reports: str = "gs://team17-mlops-neu-training-data/drift"
+
     # Laptop only, never on Cloud Run. Accept bearer tokens starting with "dev-"
     # as anonymous patients without asking Firebase, so a phone can test against
     # a local API before the team's Firebase project is set up.
