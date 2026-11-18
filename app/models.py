@@ -510,3 +510,15 @@ class Alert(Base):
     status: Mapped[str] = mapped_column(String(20), default="open")
     reviewed_by: Mapped[str | None] = mapped_column(String(128))
     reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class StaffThreadRead(Base):
+    """When the care team last read a patient's conversation in the care portal,
+    so the inbox can count what the patient sent since. One row per patient:
+    the care team shares one inbox."""
+
+    __tablename__ = "staff_thread_reads"
+
+    patient_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("patients.id"), primary_key=True)
+    read_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    read_by: Mapped[str | None] = mapped_column(String(128))

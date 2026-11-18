@@ -145,6 +145,67 @@ Drift needs the model's training statistics in `model_versions.training_stats`, 
 python -m scripts.make_training_stats ../MLModel/Data_Pipeline/data/processed/hourly_features.csv parkinsons-risk-demo-v1 parkinsons-risk-demo-v2
 ```
 
+## Live: phone, Backend, and care portal together
+
+The care portal (Careportal) reads the same API as the phone, so what the phone sends shows on the portal, and what the care team sends reaches the phone. Laptop only, with `DEV_AUTH=true`:
+
+- **Care team sign-in:** a bearer token `dev-staff:<email>` signs in as a care team member with that hospital email. The role comes from the email: `nurse.*` is a nurse, `admin.*` an admin, anyone else a doctor.
+- **Portal endpoints** (`app/routers/staff_live.py`), built from what the phone sends:
+
+| Endpoint | What the portal shows |
+|---|---|
+| `GET /v1/staff/inbox` | Every patient's conversation, newest first, with unread counts |
+| `GET`, `POST /v1/staff/patients/{id}/messages`, `POST .../messages/read` | The thread. A care team message reaches the phone as a message; a patient's call back request shows as theirs |
+| `POST /v1/staff/patients/{id}/check-in-requests` | Asks for a check-in now. The phone opens the check-in; the next one answers it |
+| `GET /v1/staff/patients/{id}/monitoring/summary` | 14-day averages: OFF hours a day, dose adherence, wear time, and when the phone last synced |
+| `GET /v1/staff/patients/{id}/monitoring/days/{day}` | One day: the model's hourly tremor estimate (OFF risk x 4, so 2 is the OFF line), doses, and check-ins |
+| `GET /v1/staff/patients/{id}/monitoring/trend?days=28` | OFF hours, dose adherence, and wear time per day |
+
+- **CORS:** `CORS_ORIGINS` lists the pages that may call the API from a browser: none by default, the portal's dev server (`http://localhost:5173`) in `.env.example`.
+
+```bash
+# Backend (this repo): API on :8000, with DEV_AUTH=true in .env
+python -m scripts.seed_models        # without it phones are told there is no model, so no tremor line
+uvicorn app.main:app --host 0.0.0.0 --port 8000
+
+# Careportal: dev sign-in against this API, refreshing every 5 s
+VITE_USE_FAKE_API=false VITE_DEV_AUTH=true VITE_LIVE_REFRESH_MS=5000 npm run dev
+# open http://localhost:5173, sign in as dr.rivera@mednova-hospital.org (any password)
+
+# AndroidApp, on the emulator (10.0.2.2 is the laptop)
+./gradlew :app:installDebug -PcareloopApiMode=http -PcareloopApiBaseUrl=http://10.0.2.2:8000 -PcareloopDevAuth=true
+```
+
+Register a patient on the portal (or `POST /v1/staff/patients`) and enter its code in the app. The portal picks up what the phone sends within its refresh time. The phone picks up a care team message within 10 seconds while its Messages screen is open; otherwise at its next sync (app open, Sync now, or the background sync), since the Backend sends no push yet.
+
+**No phone? Stream as one.** `scripts/simulate_stream.py` (standard library only) plays a phone and a care team against the API:
+
+```bash
+python scripts/simulate_stream.py setup                 # a patient, an enrolled phone, a prescription
+python scripts/simulate_stream.py phone --interval 2    # stream: watch chunks, model output, heart rate and steps, check-ins, doses, call back requests
+python scripts/simulate_stream.py phone --code ABCD-1234   # or enroll with a code from the portal first
+python scripts/simulate_stream.py staff-watch           # prints what the portal would show as it changes
+python scripts/simulate_stream.py say "How are the mornings?"   # care team to phone
+python scripts/simulate_stream.py checkin               # care team asks for a check-in; the phone answers it
+python scripts/simulate_stream.py demo                  # all of the above, taking turns
+```
+
+The model output starts 12 hours back and moves one hour per send, so the portal's day timeline fills in while you watch. Heart rate reaches the API, but the portal has no heart rate view yet.
+
+**What it looks like** (Android emulator, API 36, 2026-11-09):
+
+| Portal: messages sent to the phone | Phone: they arrive with no pull | Phone: a check-in, sent to the portal |
+|---|---|---|
+| ![Care portal message thread with Emulator Patient](docs/screenshots/live-portal-messages.jpg) | ![The app's Messages screen showing the portal's messages](docs/screenshots/live-phone-messages-auto.jpg) | ![The app's check-in form](docs/screenshots/live-phone-checkin.jpg) |
+
+The day timeline while `simulate_stream.py phone` runs: the model's tremor estimate each hour, doses (orange), and check-ins (circles):
+
+![Care portal symptom timeline filled by the stream](docs/screenshots/live-portal-day-timeline.jpg)
+
+The emulator's own watch data (Demo tools, "Make 2 hours of watch data") on the portal: wear time and when it last synced:
+
+![Care portal overview of the emulator patient](docs/screenshots/live-portal-overview-emulator.jpg)
+
 ## Configuration
 
 Copy `.env.example` to `.env` and fill in local values. Never commit real secrets. They live in GitHub and cloud secret stores.
@@ -230,6 +291,7 @@ Newest first. One row per merged PR.
 
 | Date | Who | What changed | PR |
 |---|---|---|---|
+| 2026-11-09 | Ayush Varma | Added the care portal's live view of the phone (`app/routers/staff_live.py`): inbox, messages both ways, check-in requests, and monitoring summary, day and trend; dev care team sign-in (`dev-staff:`), CORS for the portal, `scripts/simulate_stream.py`, and screenshots of a live run | - |
 | 2026-11-09 | Sam Selvaraj | Added browser access for the care portal (`CORS_ORIGINS`): only the listed addresses, checked at startup, no cookies | — |
 | 2026-10-25 | Ayush Varma | Added screenshots of a real phone run (`docs/screenshots/`) and README steps for testing the app against a local API | - |
 | 2026-10-25 | Ayush Varma | Added tests for every new patient app call (own data only, repeated `client_id`) and for the `/dev` forms | - |
