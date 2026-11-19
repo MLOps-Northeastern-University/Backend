@@ -325,6 +325,7 @@ Newest first. One row per merged PR.
 
 | Date | Who | What changed | PR |
 |---|---|---|---|
+| 2026-11-18 | Sam Selvaraj | Scoring with the released model on the server (`app/scoring/`): any model family, its inputs built with the MLModel pipelines' own code, each ended hour scored once per version and used by the portal's OFF hours; the nightly prediction-drift check and its retrain report; the patient's affected side and DBS (`PATCH /v1/staff/patients/{id}`); one CORS setting, empty by default | (this PR) |
 | 2026-11-09 | Ayush Varma | Added the care portal's live view of the phone (`app/routers/staff_live.py`): inbox, messages both ways, check-in requests, and monitoring summary, day and trend; dev care team sign-in (`dev-staff:`), CORS for the portal, `scripts/simulate_stream.py`, and screenshots of a live run | - |
 | 2026-11-09 | Sam Selvaraj | Added browser access for the care portal (`CORS_ORIGINS`): only the listed addresses, checked at startup, no cookies | — |
 | 2026-10-25 | Ayush Varma | Added screenshots of a real phone run (`docs/screenshots/`) and README steps for testing the app against a local API | - |
