@@ -282,6 +282,7 @@ Every request except `/healthz` sends `Authorization: Bearer <Firebase ID token>
 | `POST /v1/staff/patients` | Careportal | Creates a patient and their one-time code |
 | `GET /v1/staff/patients` | Careportal | Lists patients, with search and status filter |
 | `GET /v1/staff/patients/{id}` | Careportal | Shows one patient, with their current medicines |
+| `PATCH /v1/staff/patients/{id}` | Careportal | Corrects the name or phone, changes the monitoring length (not once ended, not to before today), sets the more affected side and DBS. Only the fields sent change; an unknown field is a 422 |
 | `PUT /v1/staff/patients/{id}/prescription` | Careportal | Replaces the patient's medicines (old ones kept as history) |
 
 ## Checks

@@ -170,7 +170,11 @@ def get_patient(
 @router.patch(
     "/patients/{patient_id}",
     response_model=PatientDetail,
-    responses={**STAFF_ERRORS, 404: {"description": "No patient with this ID"}},
+    responses={
+        **STAFF_ERRORS,
+        404: {"description": "No patient with this ID"},
+        409: {"description": "Monitoring has ended, so its length can't change"},
+    },
 )
 def update_patient(
     patient_id: UUID,
@@ -178,15 +182,35 @@ def update_patient(
     staff: dict = Depends(current_staff),
     db: Session = Depends(get_db),
 ):
-    """Set what the care team knows later: for Parkinson's, the side it affects more and DBS.
+    """Correct the patient's name or phone, change how long monitoring lasts, or set what the
+    care team knows later (for Parkinson's, the side it affects more and DBS).
     Only the fields sent change. Returns the patient's page, as GET does."""
     patient = db.get(Patient, patient_id)
     if patient is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No patient with this ID.")
-    for field, value in body.model_dump(exclude_unset=True).items():
+
+    changes = body.model_dump(exclude_unset=True)
+    if "monitoring_days" in changes:
+        set_monitoring_days(patient.enrollment, changes.pop("monitoring_days"))
+    for field, value in changes.items():
         setattr(patient, field, value)
     db.commit()
     return get_patient(patient_id, staff, db)
+
+
+def set_monitoring_days(enrollment: Enrollment, days: int) -> None:
+    """Monitoring can't change once it has ended, or end before today."""
+    if enrollment.status == "ended":
+        raise HTTPException(status.HTTP_409_CONFLICT, "Monitoring has ended, so its length is fixed.")
+    enrolled_at = as_utc(enrollment.enrolled_at)
+    if enrolled_at is not None:
+        today = (datetime.now(UTC) - enrolled_at) // timedelta(days=1) + 1   # day 1 is enrollment day
+        if days < today:
+            raise HTTPException(
+                status.HTTP_422_UNPROCESSABLE_CONTENT,
+                f"They're on day {today} already, so monitoring can't be shorter than {today} days.",
+            )
+    enrollment.monitoring_days = days
 
 
 @router.put(

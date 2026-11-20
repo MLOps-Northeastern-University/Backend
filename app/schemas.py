@@ -361,8 +361,20 @@ class CreatePatientRequest(BaseModel):
 
 
 class UpdatePatientRequest(BaseModel):
-    """What the care team can change after creating a patient. Fields left out stay as they are."""
+    """What the care team can change after creating a patient, with the same rules as creating one.
+    Fields left out stay as they are. A field this doesn't know is an error, not ignored, so a
+    change the Backend can't make is never reported as saved."""
 
+    model_config = {"extra": "forbid"}
+
+    # Corrections. Left out to keep them; they can't be emptied (null is a 422), so None is only
+    # the "not sent" default.
+    full_name: str = Field(default=None, min_length=1, max_length=200)
+    phone: str = Field(default=None, min_length=7, max_length=30, pattern=r"^[0-9+\-() ]+$")
+    # How long monitoring lasts: not once it has ended (409), and not shorter than the days
+    # already monitored (422).
+    monitoring_days: int = Field(default=None, ge=1, le=90)
+    # Parkinson's, often known only later: null clears them.
     affected_side: Side | None = None
     dbs: bool | None = None
 

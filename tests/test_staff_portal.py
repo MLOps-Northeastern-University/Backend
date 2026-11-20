@@ -196,3 +196,76 @@ def test_a_patient_cannot_update_patients(client, sign_in, patient_user):
     sign_in(patient_user)
     response = client.patch(f"/v1/staff/patients/{uuid.uuid4()}", json={"dbs": True})
     assert response.status_code == 403
+
+
+# ---- Corrections and monitoring length (PATCH) -------------------------------------------------
+
+def _enrolled(db, patient_id: str, days_ago: float, status: str = "active"):
+    """Mark the patient as enrolled `days_ago` days ago, as their app would."""
+    from datetime import UTC, datetime, timedelta
+
+    from app.models import Patient
+
+    enrollment = db.get(Patient, uuid.UUID(patient_id)).enrollment
+    enrollment.status = status
+    enrollment.enrolled_at = datetime.now(UTC) - timedelta(days=days_ago)
+    db.commit()
+
+
+def test_name_phone_and_monitoring_days_can_be_corrected(client, sign_in, nurse_user):
+    sign_in(nurse_user)
+    patient_id = client.post("/v1/staff/patients", json=NEW_PATIENT).json()["patient_id"]
+
+    response = client.patch(
+        f"/v1/staff/patients/{patient_id}",
+        json={"full_name": "Ayush K. Kumar", "phone": "+1 555 0199", "monitoring_days": 45},
+    )
+
+    assert response.status_code == 200
+    detail = response.json()
+    assert (detail["full_name"], detail["phone"], detail["monitoring_days"]) == (
+        "Ayush K. Kumar", "+1 555 0199", 45)
+    assert detail["age"] == NEW_PATIENT["age"]   # left out, so unchanged
+
+
+def test_a_field_the_backend_doesnt_know_is_rejected_not_ignored(client, sign_in, nurse_user):
+    sign_in(nurse_user)
+    patient_id = client.post("/v1/staff/patients", json=NEW_PATIENT).json()["patient_id"]
+
+    response = client.patch(f"/v1/staff/patients/{patient_id}", json={"age": 70})
+
+    assert response.status_code == 422
+
+
+def test_name_and_phone_cant_be_emptied_or_malformed(client, sign_in, nurse_user):
+    sign_in(nurse_user)
+    patient_id = client.post("/v1/staff/patients", json=NEW_PATIENT).json()["patient_id"]
+
+    for body in ({"full_name": None}, {"full_name": ""}, {"phone": None}, {"phone": "call me"},
+                 {"monitoring_days": None}, {"monitoring_days": 91}):
+        assert client.patch(f"/v1/staff/patients/{patient_id}", json=body).status_code == 422, body
+
+
+def test_monitoring_cant_be_shortened_to_before_today(client, db, sign_in, nurse_user):
+    sign_in(nurse_user)
+    patient_id = client.post("/v1/staff/patients", json=NEW_PATIENT).json()["patient_id"]
+    _enrolled(db, patient_id, days_ago=9.5)   # day 10
+
+    too_short = client.patch(f"/v1/staff/patients/{patient_id}", json={"monitoring_days": 9})
+    today = client.patch(f"/v1/staff/patients/{patient_id}", json={"monitoring_days": 10})
+
+    assert too_short.status_code == 422
+    assert "day 10" in too_short.json()["detail"]
+    assert today.status_code == 200 and today.json()["monitoring_days"] == 10
+
+
+def test_monitoring_length_is_fixed_once_ended(client, db, sign_in, nurse_user):
+    sign_in(nurse_user)
+    patient_id = client.post("/v1/staff/patients", json=NEW_PATIENT).json()["patient_id"]
+    _enrolled(db, patient_id, days_ago=5, status="ended")
+
+    response = client.patch(f"/v1/staff/patients/{patient_id}", json={"monitoring_days": 60})
+    name = client.patch(f"/v1/staff/patients/{patient_id}", json={"full_name": "Still Correctable"})
+
+    assert response.status_code == 409
+    assert name.status_code == 200
