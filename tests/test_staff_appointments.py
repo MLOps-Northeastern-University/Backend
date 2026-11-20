@@ -159,3 +159,79 @@ def test_another_patients_request_or_appointment_is_not_found(client):
     other_base = f"/v1/staff/patients/{other['patient_id']}"
     assert client.post(f"{other_base}/requests/{request_id}/answer", json={"status": "closed"}, headers=DOCTOR).status_code == 404
     assert client.post(f"{other_base}/appointments/{apt['appointment_id']}/cancel", headers=DOCTOR).status_code == 404
+
+
+def next_weekday(days_ahead=7):
+    from zoneinfo import ZoneInfo
+    day = (datetime.now(ZoneInfo("America/New_York")) + timedelta(days=days_ahead)).date()
+    while day.weekday() >= 5:
+        day += timedelta(days=1)
+    return day
+
+
+def at(day, hour, minute=0) -> str:
+    from zoneinfo import ZoneInfo
+    return datetime(day.year, day.month, day.day, hour, minute, tzinfo=ZoneInfo("America/New_York")).isoformat()
+
+
+def test_a_doctor_is_not_booked_twice_at_once(client):
+    maria = enrolled_patient(client)
+    ana = client.post("/v1/staff/patients", json={**NEW_PATIENT, "full_name": "Ana Silva"}, headers=DOCTOR).json()["patient_id"]
+    day = next_weekday()
+    first = client.post(f"/v1/staff/patients/{maria}/appointments", json={"start": at(day, 10)}, headers=DOCTOR).json()
+
+    # Ana with the same doctor at 10:15: refused, naming the one in the way
+    clash = client.post(f"/v1/staff/patients/{ana}/appointments", json={"start": at(day, 10, 15)}, headers=DOCTOR)
+    assert clash.status_code == 409
+    assert clash.json()["detail"] == "Dr Rivera already has an appointment from 10:00 to 10:30 with Maria Alvarez."
+    # Another doctor at the same time, or the same doctor right after, is fine
+    other = {"start": at(day, 10), "with_whom": "Dr Okafor"}
+    assert client.post(f"/v1/staff/patients/{ana}/appointments", json=other, headers=DOCTOR).status_code == 201
+    later = client.post(f"/v1/staff/patients/{ana}/appointments", json={"start": at(day, 10, 30), "with_whom": "dr rivera"},
+                        headers=DOCTOR)
+    assert later.status_code == 201
+
+    # Moving into the 10:00 is refused too; moving the 10:00 itself within its own time is not
+    moved = client.patch(f"/v1/staff/patients/{ana}/appointments/{later.json()['appointment_id']}",
+                         json={"start": at(day, 10)}, headers=DOCTOR)
+    assert moved.status_code == 409
+    longer = client.patch(f"/v1/staff/patients/{maria}/appointments/{first['appointment_id']}",
+                          json={"minutes": 20}, headers=DOCTOR)
+    assert longer.status_code == 200
+
+    # A cancelled appointment frees its time
+    client.post(f"/v1/staff/patients/{maria}/appointments/{first['appointment_id']}/cancel", headers=DOCTOR)
+    assert client.post(f"/v1/staff/patients/{ana}/appointments", json={"start": at(day, 10)}, headers=DOCTOR).status_code == 201
+
+
+def test_availability_shows_the_days_free_and_taken_slots(client):
+    maria = enrolled_patient(client)
+    day = next_weekday()
+    booked = client.post(f"/v1/staff/patients/{maria}/appointments", json={"start": at(day, 9, 30)}, headers=DOCTOR).json()
+
+    got = client.get("/v1/staff/availability", params={"day": day.isoformat(), "with_whom": "Dr Rivera"}, headers=NURSE).json()
+    assert got["open"] is True and got["opens"] == "09:00" and got["closes"] == "17:00"
+    assert len(got["slots"]) == 16                                  # 9:00 to 17:00 in half hours
+    taken = [s for s in got["slots"] if not s["free"]]
+    assert [(s["patient_name"], s["appointment_id"]) for s in taken] == [("Maria Alvarez", booked["appointment_id"])]
+
+    # Moving that appointment: its own slot counts as free
+    moving = client.get("/v1/staff/availability", headers=NURSE, params={
+        "day": day.isoformat(), "with_whom": "Dr Rivera", "ignore": booked["appointment_id"]}).json()
+    assert all(s["free"] for s in moving["slots"])
+    # An hour long: the slots that would run into 9:30 are taken, and the last starts at 16:00
+    hour = client.get("/v1/staff/availability", headers=NURSE, params={
+        "day": day.isoformat(), "with_whom": "Dr Rivera", "minutes": 60}).json()["slots"]
+    assert [s["free"] for s in hour[:3]] == [False, False, True]
+    assert len(hour) == 15
+
+    saturday = day + timedelta(days=5 - day.weekday())
+    closed = client.get("/v1/staff/availability", params={"day": saturday.isoformat()}, headers=NURSE).json()
+    assert closed["open"] is False and closed["slots"] == []
+
+
+def test_the_doctors_are_the_patients_doctors_and_who_is_booked(client):
+    maria = enrolled_patient(client)
+    client.post(f"/v1/staff/patients/{maria}/appointments", json={"start": at(next_weekday(), 11), "with_whom": "Dr Okafor"},
+                headers=DOCTOR)
+    assert client.get("/v1/staff/doctors", headers=NURSE).json()["doctors"] == ["Dr Okafor", "Dr Rivera"]

@@ -13,10 +13,16 @@ shown in Messages, not in the Appointments tab.
     POST /v1/staff/patients/{id}/appointments                book one without a request (a follow-up)
     PATCH /v1/staff/patients/{id}/appointments/{apt}         move it, or change how or where
     POST /v1/staff/patients/{id}/appointments/{apt}/cancel
+    GET  /v1/staff/availability?day=&with_whom=              a doctor's free and taken slots that day
+    GET  /v1/staff/doctors                                   who appointments can be with
+
+A doctor can't be booked twice at once: a booking or a move that overlaps another confirmed appointment with
+the same person is refused (409), naming the one in the way.
 """
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Literal
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import AwareDatetime, BaseModel, Field, field_validator, model_validator
@@ -24,10 +30,11 @@ from sqlalchemy import case, select
 from sqlalchemy.orm import Session
 
 from app.auth import current_staff
+from app.config import settings
 from app.db import get_db
 from app.models import Appointment, Patient, PatientRequest, as_utc, utc_now
 from app.patient_data import care_team_for, parse_public_id, public_id
-from app.routers.staff_live import STAFF_ERRORS, get_patient, patient_name
+from app.routers.staff_live import PATIENT_TIMEZONE, STAFF_ERRORS, get_patient, patient_name
 
 router = APIRouter(prefix="/v1/staff", tags=["Care portal: appointments"])
 
@@ -224,16 +231,48 @@ def not_in_the_past(start: datetime) -> None:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "That time has passed. Choose a time ahead.")
 
 
+def clinic_zone() -> ZoneInfo:
+    return ZoneInfo(PATIENT_TIMEZONE)
+
+
+def same_person(a: str | None, b: str | None) -> bool:
+    return bool(a) and bool(b) and a.strip().casefold() == b.strip().casefold()
+
+
+def clash(db: Session, with_whom: str | None, start: datetime, end: datetime, ignore: int | None = None):
+    """The confirmed appointment with the same person that overlaps start to end, or None."""
+    if not with_whom:
+        return None
+    rows = db.scalars(
+        select(Appointment).where(Appointment.status == "confirmed", Appointment.start < end, Appointment.end > start)
+    )
+    return next((r for r in rows if r.id != ignore and same_person(r.with_whom, with_whom)), None)
+
+
+def refuse_clash(db: Session, with_whom: str | None, start: datetime, end: datetime, ignore: int | None = None) -> None:
+    other = clash(db, with_whom, start, end, ignore)
+    if other is None:
+        return
+    zone = clinic_zone()
+    span = f"{as_utc(other.start).astimezone(zone):%H:%M} to {as_utc(other.end).astimezone(zone):%H:%M}"
+    who = patient_name(db.get(Patient, other.patient_id))
+    raise HTTPException(status.HTTP_409_CONFLICT, f"{with_whom} already has an appointment from {span} with {who}.")
+
+
 def book(db: Session, patient: Patient, booking: AppointmentIn, staff: dict) -> Appointment:
     can_book(patient)
     not_in_the_past(booking.start)
     team = (care_team_for(patient.enrollment) or [{}])[0] if patient.enrollment else {}
+    start = as_utc(booking.start)
+    end = start + timedelta(minutes=booking.minutes)
+    with_whom = booking.with_whom or team.get("doctor") or staff.get("name")
+    refuse_clash(db, with_whom, start, end)
     row = Appointment(
         patient_id=patient.id,
-        start=as_utc(booking.start),
-        end=as_utc(booking.start) + timedelta(minutes=booking.minutes),
+        start=start,
+        end=end,
         type=booking.type,
-        with_whom=booking.with_whom or team.get("doctor") or staff.get("name"),
+        with_whom=with_whom,
         location=None if booking.type == "video" else booking.location or team.get("hospital"),
         video_url=booking.video_url if booking.type == "video" else None,
         status="confirmed",
@@ -397,6 +436,7 @@ def change_appointment(
         place = changes.get("location") if "location" in changes else row.location
         team = (care_team_for(patient.enrollment) or [{}])[0] if patient.enrollment else {}
         row.type, row.video_url, row.location = "in_person", None, place or team.get("hospital")
+    refuse_clash(db, row.with_whom, as_utc(row.start), as_utc(row.end), ignore=row.id)
     db.commit()
     return appointment_out(db, row, patient)
 
@@ -415,3 +455,101 @@ def cancel_appointment(
     row.status = "cancelled"
     db.commit()
     return appointment_out(db, row, patient)
+
+
+# ---------- Availability ----------
+
+
+class Slot(BaseModel):
+    start: datetime
+    end: datetime
+    free: bool
+    # Taken: who it is with, so the care team sees the day at a glance
+    patient_name: str | None = None
+    appointment_id: str | None = None
+
+
+class Availability(BaseModel):
+    day: date
+    with_whom: str | None
+    timezone: str
+    # False on a weekend: the clinic books weekdays
+    open: bool
+    opens: str
+    closes: str
+    slot_minutes: int
+    slots: list[Slot]
+
+
+class DoctorList(BaseModel):
+    doctors: list[str]
+
+
+def clock(text: str) -> time:
+    hours, minutes = text.split(":")
+    return time(int(hours), int(minutes))
+
+
+@router.get("/availability", response_model=Availability, responses=STAFF_ERRORS)
+def availability(
+    day: date,
+    with_whom: str | None = Query(default=None, max_length=200, description="Empty: everyone's appointments count"),
+    minutes: int = Query(default=30, ge=10, le=240, description="How long the appointment to book is"),
+    ignore: str | None = Query(default=None, description="An appointment being moved, which doesn't count"),
+    staff: dict = Depends(current_staff),
+    db: Session = Depends(get_db),
+):
+    """The day's slots in clinic hours, each free or taken (and by whom), for booking or moving an appointment
+    of this length. Past slots today count as taken. Times are in the clinic's time zone."""
+    zone = clinic_zone()
+    is_open = day.weekday() < 5
+    slots: list[Slot] = []
+    if is_open:
+        start_of_day = datetime.combine(day, clock(settings.clinic_opens), zone)
+        end_of_day = datetime.combine(day, clock(settings.clinic_closes), zone)
+        ignore_id = parse_public_id("apt", ignore)
+        rows = [
+            r for r in db.scalars(
+                select(Appointment).where(Appointment.status == "confirmed", Appointment.start < end_of_day,
+                                          Appointment.end > start_of_day)
+            )
+            if r.id != ignore_id and (not with_whom or same_person(r.with_whom, with_whom))
+        ]
+        now = datetime.now(UTC)
+        step = timedelta(minutes=settings.booking_slot_minutes)
+        length = timedelta(minutes=minutes)
+        at = start_of_day
+        while at + length <= end_of_day:
+            begin, finish = as_utc(at), as_utc(at + length)
+            taken = next((r for r in rows if as_utc(r.start) < finish and as_utc(r.end) > begin), None)
+            slots.append(Slot(
+                start=begin, end=finish, free=taken is None and begin > now,
+                patient_name=patient_name(db.get(Patient, taken.patient_id)) if taken else None,
+                appointment_id=public_id("apt", taken.id) if taken else None,
+            ))
+            at += step
+    return Availability(day=day, with_whom=with_whom, timezone=PATIENT_TIMEZONE, open=is_open,
+                        opens=settings.clinic_opens, closes=settings.clinic_closes,
+                        slot_minutes=settings.booking_slot_minutes, slots=slots)
+
+
+@router.get("/doctors", response_model=DoctorList, responses=STAFF_ERRORS)
+def doctors(staff: dict = Depends(current_staff), db: Session = Depends(get_db)):
+    """Who appointments can be with: every patient's doctor and everyone already booked with, and the signed-in
+    doctor. Until the Backend keeps a staff list, this is the best list there is."""
+    from app.models import Enrollment
+
+    names: dict[str, str] = {}
+
+    def keep(name: str | None) -> None:
+        if name and name.strip():
+            names.setdefault(name.strip().casefold(), name.strip())
+
+    for team in db.scalars(select(Enrollment.care_team)):
+        for entry in team or []:
+            keep((entry or {}).get("doctor"))
+    for name in db.scalars(select(Appointment.with_whom).distinct()):
+        keep(name)
+    if staff.get("role") == "doctor":
+        keep(staff.get("name"))
+    return DoctorList(doctors=sorted(names.values(), key=str.casefold))

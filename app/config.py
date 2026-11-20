@@ -28,6 +28,11 @@ class Settings(BaseSettings):
     clinic_name: str | None = None
     clinic_phone: str | None = None
     clinic_hours: str | None = None
+    # When appointments can be booked, in the clinic's time zone (staff_live.PATIENT_TIMEZONE): weekdays
+    # from opens to closes, in slots of this many minutes. The Appointments tab offers the free ones.
+    clinic_opens: str = "09:00"
+    clinic_closes: str = "17:00"
+    booking_slot_minutes: int = 30
 
     # How long the one-time code on the discharge sheet stays valid.
     code_valid_hours: int = 72

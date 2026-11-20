@@ -185,6 +185,10 @@ The care portal (Careportal) reads the same API as the phone, so what the phone 
 | `GET /v1/staff/appointments?start=&end=` | The clinic's schedule, two weeks from today by default; `include_cancelled` |
 | `GET`, `POST /v1/staff/patients/{id}/appointments` | One patient's appointments; book one without a request (a follow-up) |
 | `PATCH /v1/staff/patients/{id}/appointments/{apt}`, `POST .../cancel` | Move it or change how or where (a video needs its link); cancel it |
+| `GET /v1/staff/availability?day=&with_whom=&minutes=` | That day's slots in clinic hours (`CLINIC_OPENS` to `CLINIC_CLOSES`, weekdays), each free or taken and by whom |
+| `GET /v1/staff/doctors` | Who appointments can be with: the patients' doctors and everyone booked with |
+
+A doctor is never booked twice at once: a booking or a move that overlaps another confirmed appointment with the same person is refused with 409, naming the one in the way.
 
 - **CORS:** `CORS_ORIGINS` lists the pages that may call the API from a browser: none by default, the portal's dev server (`http://localhost:5173`) in `.env.example`.
 
