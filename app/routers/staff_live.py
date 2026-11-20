@@ -13,8 +13,9 @@ against this API without changes:
     GET  /v1/staff/patients/{id}/monitoring/days/{day}
     GET  /v1/staff/patients/{id}/monitoring/trend
 
-Until the phone has a chat box, what the patient "says" in the conversation is
-their requests (POST /v1/me/requests: appointment, call back).
+What the patient says in the conversation is their messages from the app
+(POST /v1/me/messages) and their call back requests. Appointment requests are
+the Appointments tab's (app/routers/staff_appointments.py), not the thread's.
 
 The portal draws tremor on the MDS-UPDRS 0 to 4 scale in 10-minute intervals,
 but today's model scores one OFF risk (0 to 1) per hour. Until a tremor model
@@ -238,15 +239,19 @@ def request_view(patient: Patient, request: PatientRequest) -> ThreadMessage:
 
 def thread_of(db: Session, patient: Patient) -> list[ThreadMessage]:
     staff = db.scalars(select(Message).where(Message.patient_id == patient.id)).all()
-    asked = db.scalars(select(PatientRequest).where(PatientRequest.patient_id == patient.id)).all()
+    asked = db.scalars(
+        select(PatientRequest).where(PatientRequest.patient_id == patient.id, PatientRequest.type == "call_back")
+    ).all()
     messages = [staff_message_view(db, m) for m in staff] + [request_view(patient, r) for r in asked]
     return sorted(messages, key=lambda m: m.sent_at)
 
 
 def unread_count(db: Session, patient_id: UUID) -> int:
-    """What the patient sent (requests and messages) since the care team last read the thread."""
+    """What the patient sent (messages and call back requests) since the care team last read the thread."""
     read_at = db.scalar(select(StaffThreadRead.read_at).where(StaffThreadRead.patient_id == patient_id))
-    requests = select(func.count(PatientRequest.id)).where(PatientRequest.patient_id == patient_id)
+    requests = select(func.count(PatientRequest.id)).where(
+        PatientRequest.patient_id == patient_id, PatientRequest.type == "call_back"
+    )
     messages = select(func.count(Message.id)).where(Message.patient_id == patient_id, Message.sender == "patient")
     if read_at is not None:
         requests = requests.where(PatientRequest.created_at > read_at)

@@ -1,0 +1,161 @@
+"""The appointment loop (app/routers/staff_appointments.py), driven end to end with DEV_AUTH tokens: the patient
+asks in the app, the care team books it in the portal, and the app sees it in its care plan and requests."""
+from datetime import UTC, datetime, timedelta
+
+import pytest
+
+from app.config import settings
+
+DOCTOR = {"Authorization": "Bearer dev-staff:dr.rivera@mednova-hospital.org"}
+NURSE = {"Authorization": "Bearer dev-staff:nurse.kim@mednova-hospital.org"}
+PHONE = {"Authorization": "Bearer dev-phone-apt"}
+NEW_PATIENT = {
+    "full_name": "Maria Alvarez", "phone": "+1 555 0100", "age": 68, "sex": "female",
+    "conditions": ["parkinsons"], "monitoring_days": 30,
+}
+
+
+@pytest.fixture(autouse=True)
+def dev_auth_and_clinic(monkeypatch):
+    monkeypatch.setattr(settings, "dev_auth", True)
+    monkeypatch.setattr(settings, "clinic_name", "MedNova Movement Disorders Clinic")
+
+
+def enrolled_patient(client) -> str:
+    created = client.post("/v1/staff/patients", json=NEW_PATIENT, headers=DOCTOR).json()
+    assert client.post("/v1/enroll", json={"code": created["one_time_code"]}, headers=PHONE).status_code == 200
+    return created["patient_id"]
+
+
+def soon(days=3, hour=15) -> datetime:
+    return (datetime.now(UTC) + timedelta(days=days)).replace(hour=hour, minute=0, second=0, microsecond=0)
+
+
+def ask(client, client_id, kind="appointment", reason="Stiff mornings"):
+    body = {"client_id": client_id, "type": kind, "reason": reason, "preferred_times": [soon(2).isoformat()]}
+    return client.post("/v1/me/requests", json=body, headers=PHONE).json()["request_id"]
+
+
+def test_the_patient_asks_and_the_care_team_books_it(client):
+    patient_id = enrolled_patient(client)
+    plain = ask(client, "r-1")
+    urgent = ask(client, "r-2", "urgent_appointment", "Falling more")
+    ask(client, "r-3", "call_back", "Please call about the new dose")
+
+    # The Appointments tab's queue: appointment requests only, urgent first
+    queue = client.get("/v1/staff/appointment-requests", headers=NURSE).json()["requests"]
+    assert [r["request_id"] for r in queue] == [urgent, plain]
+    assert queue[0]["patient_name"] == "Maria Alvarez" and queue[0]["preferred_times"]
+    # ...and not the Messages thread, which keeps the call back
+    thread = client.get(f"/v1/staff/patients/{patient_id}/messages", headers=DOCTOR).json()["messages"]
+    assert [m["body"] for m in thread] == ["Call back request: Please call about the new dose"]
+
+    start = soon(2)
+    answer = {"status": "scheduled", "note": "See you then.", "appointment": {"start": start.isoformat()}}
+    booked = client.post(f"/v1/staff/patients/{patient_id}/requests/{urgent}/answer", json=answer, headers=NURSE)
+    assert booked.status_code == 200
+    apt = booked.json()["appointment"]
+    assert booked.json()["status"] == "scheduled"
+    assert apt["with_whom"] == "Dr Rivera"                              # the patient's doctor, not the nurse
+    assert apt["location"] == "MedNova Movement Disorders Clinic"        # the clinic, by default
+    assert apt["request_id"] == urgent
+    assert datetime.fromisoformat(apt["end"]) - datetime.fromisoformat(apt["start"]) == timedelta(minutes=30)
+
+    # The phone sees the booking in its care plan, and the request as scheduled with the note
+    plan = client.get("/v1/me/care-plan", headers=PHONE).json()
+    assert [a["id"] for a in plan["appointments"]] == [apt["appointment_id"]]
+    mine = {r["request_id"]: r for r in client.get("/v1/me/requests", headers=PHONE).json()["requests"]}
+    assert mine[urgent]["status"] == "scheduled" and mine[urgent]["appointment_id"] == apt["appointment_id"]
+    assert mine[urgent]["note"] == "See you then."
+
+    # Answered once only, and the queue moves on
+    again = client.post(f"/v1/staff/patients/{patient_id}/requests/{urgent}/answer", json=answer, headers=NURSE)
+    assert again.status_code == 409
+    assert [r["request_id"] for r in client.get("/v1/staff/appointment-requests", headers=NURSE).json()["requests"]] == [plain]
+
+
+def test_a_request_is_closed_with_a_note_and_a_call_back_is_called_back(client):
+    patient_id = enrolled_patient(client)
+    plain = ask(client, "r-1")
+    call = ask(client, "r-2", "call_back")
+    base = f"/v1/staff/patients/{patient_id}/requests"
+
+    # Each kind answers its own way
+    booking = {"status": "scheduled", "appointment": {"start": soon().isoformat()}}
+    assert client.post(f"{base}/{call}/answer", json=booking, headers=DOCTOR).status_code == 422
+    assert client.post(f"{base}/{plain}/answer", json={"status": "called_back"}, headers=DOCTOR).status_code == 422
+    assert client.post(f"{base}/{plain}/answer", json={"status": "scheduled"}, headers=DOCTOR).status_code == 422
+
+    closed = client.post(f"{base}/{plain}/answer", json={"status": "closed", "note": "Seen at the visit on Monday."},
+                         headers=DOCTOR)
+    assert closed.json()["status"] == "closed" and closed.json()["appointment"] is None
+    assert client.post(f"{base}/{call}/answer", json={"status": "called_back"}, headers=DOCTOR).json()["status"] == "called_back"
+    assert [r["status"] for r in client.get(base, headers=DOCTOR).json()["requests"]] == ["called_back", "closed"]
+
+
+def test_a_follow_up_is_booked_without_a_request_moved_and_cancelled(client):
+    patient_id = enrolled_patient(client)
+    base = f"/v1/staff/patients/{patient_id}/appointments"
+
+    video = {"start": soon(5).isoformat(), "type": "video"}
+    assert client.post(base, json=video, headers=DOCTOR).status_code == 422          # a video needs its link
+    past = {"start": (datetime.now(UTC) - timedelta(days=1)).isoformat()}
+    assert client.post(base, json=past, headers=DOCTOR).status_code == 422          # not in the past
+    made = client.post(base, json={"start": soon(5).isoformat(), "minutes": 45, "location": "Room 4"}, headers=DOCTOR)
+    assert made.status_code == 201
+    apt = made.json()
+    assert apt["location"] == "Room 4" and apt["request_id"] is None
+
+    # Moved to video, a day later
+    later = soon(6, hour=16)
+    moved = client.patch(f"{base}/{apt['appointment_id']}", headers=DOCTOR,
+                         json={"start": later.isoformat(), "type": "video", "video_url": "https://meet.example.org/abc"})
+    assert moved.status_code == 200
+    assert moved.json()["type"] == "video" and moved.json()["location"] is None
+    assert datetime.fromisoformat(moved.json()["start"]) == later
+    assert datetime.fromisoformat(moved.json()["end"]) - later == timedelta(minutes=45)     # keeps its length
+    assert client.patch(f"{base}/{apt['appointment_id']}", json={"video_url": ""}, headers=DOCTOR).status_code == 422
+
+    # Cancelled: the app sees it so, and it can't be moved any more
+    cancelled = client.post(f"{base}/{apt['appointment_id']}/cancel", headers=DOCTOR)
+    assert cancelled.json()["status"] == "cancelled"
+    assert client.get("/v1/me/care-plan", headers=PHONE).json()["appointments"][0]["status"] == "cancelled"
+    assert client.patch(f"{base}/{apt['appointment_id']}", json={"minutes": 20}, headers=DOCTOR).status_code == 409
+
+
+def test_the_schedule_lists_the_days_asked_for_without_cancelled_ones(client):
+    patient_id = enrolled_patient(client)
+    base = f"/v1/staff/patients/{patient_id}/appointments"
+    near = client.post(base, json={"start": soon(1).isoformat()}, headers=DOCTOR).json()
+    far = client.post(base, json={"start": soon(20).isoformat()}, headers=DOCTOR).json()
+    gone = client.post(base, json={"start": soon(2).isoformat()}, headers=DOCTOR).json()
+    client.post(f"{base}/{gone['appointment_id']}/cancel", headers=DOCTOR)
+
+    two_weeks = client.get("/v1/staff/appointments", headers=NURSE).json()["appointments"]
+    assert [a["appointment_id"] for a in two_weeks] == [near["appointment_id"]]
+    month = client.get("/v1/staff/appointments", headers=NURSE, params={
+        "start": datetime.now(UTC).isoformat(), "end": (datetime.now(UTC) + timedelta(days=30)).isoformat(),
+        "include_cancelled": True}).json()["appointments"]
+    assert [a["appointment_id"] for a in month] == [near["appointment_id"], gone["appointment_id"], far["appointment_id"]]
+    assert [a["appointment_id"] for a in client.get(base, headers=NURSE).json()["appointments"]] == [
+        near["appointment_id"], gone["appointment_id"], far["appointment_id"]]
+
+
+def test_no_booking_once_monitoring_has_ended(client, db):
+    patient_id = enrolled_patient(client)
+    from app.models import Enrollment
+    enrollment = db.query(Enrollment).filter(Enrollment.patient_id == patient_id).one()
+    enrollment.status = "ended"
+    db.commit()
+    made = client.post(f"/v1/staff/patients/{patient_id}/appointments", json={"start": soon().isoformat()}, headers=DOCTOR)
+    assert made.status_code == 409
+
+
+def test_another_patients_request_or_appointment_is_not_found(client):
+    patient_id = enrolled_patient(client)
+    other = client.post("/v1/staff/patients", json={**NEW_PATIENT, "full_name": "Ana Silva"}, headers=DOCTOR).json()
+    request_id = ask(client, "r-1")
+    apt = client.post(f"/v1/staff/patients/{patient_id}/appointments", json={"start": soon().isoformat()}, headers=DOCTOR).json()
+    other_base = f"/v1/staff/patients/{other['patient_id']}"
+    assert client.post(f"{other_base}/requests/{request_id}/answer", json={"status": "closed"}, headers=DOCTOR).status_code == 404
+    assert client.post(f"{other_base}/appointments/{apt['appointment_id']}/cancel", headers=DOCTOR).status_code == 404

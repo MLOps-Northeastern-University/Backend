@@ -169,11 +169,22 @@ The care portal (Careportal) reads the same API as the phone, so what the phone 
 | Endpoint | What the portal shows |
 |---|---|
 | `GET /v1/staff/inbox` | Every patient's conversation, newest first, with unread counts |
-| `GET`, `POST /v1/staff/patients/{id}/messages`, `POST .../messages/read` | The thread. A care team message reaches the phone as a message; a patient's call back request shows as theirs |
+| `GET`, `POST /v1/staff/patients/{id}/messages`, `POST .../messages/read` | The thread. A care team message reaches the phone as a message; the patient's messages and call back requests show as theirs |
 | `POST /v1/staff/patients/{id}/check-in-requests` | Asks for a check-in now. The phone opens the check-in; the next one answers it |
 | `GET /v1/staff/patients/{id}/monitoring/summary` | 14-day averages: OFF hours a day, dose adherence, wear time, and when the phone last synced |
 | `GET /v1/staff/patients/{id}/monitoring/days/{day}` | One day: the model's hourly tremor estimate (OFF risk x 4, so 2 is the OFF line), doses, and check-ins |
 | `GET /v1/staff/patients/{id}/monitoring/trend?days=28` | OFF hours, dose adherence, and wear time per day |
+
+- **Appointments** (`app/routers/staff_appointments.py`): the patient asks in the app, the care team books it, and the phone shows it on Care (care plan `appointments`) and the request as scheduled (`GET /v1/me/requests`). Appointment requests aren't in the Messages thread.
+
+| Endpoint | What it does |
+|---|---|
+| `GET /v1/staff/appointment-requests?status=open` | Every patient's appointment requests waiting for a booking, urgent first, then oldest |
+| `GET /v1/staff/patients/{id}/requests` | One patient's requests (appointments and call backs), open first |
+| `POST /v1/staff/patients/{id}/requests/{req}/answer` | `scheduled` with an `appointment` books it; `called_back` (call backs) or `closed`; an optional `note` for the patient |
+| `GET /v1/staff/appointments?start=&end=` | The clinic's schedule, two weeks from today by default; `include_cancelled` |
+| `GET`, `POST /v1/staff/patients/{id}/appointments` | One patient's appointments; book one without a request (a follow-up) |
+| `PATCH /v1/staff/patients/{id}/appointments/{apt}`, `POST .../cancel` | Move it or change how or where (a video needs its link); cancel it |
 
 - **CORS:** `CORS_ORIGINS` lists the pages that may call the API from a browser: none by default, the portal's dev server (`http://localhost:5173`) in `.env.example`.
 

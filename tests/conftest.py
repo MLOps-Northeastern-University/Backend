@@ -32,6 +32,15 @@ from app.main import app
 
 
 @pytest.fixture(autouse=True)
+def no_clinic_from_env(monkeypatch):
+    """The laptop's .env may name a clinic; tests start with none, and set one when they need it."""
+    from app.config import settings
+
+    for name in ("clinic_name", "clinic_phone", "clinic_hours"):
+        monkeypatch.setattr(settings, name, None)
+
+
+@pytest.fixture(autouse=True)
 def fresh_database():
     """Every test starts with empty tables."""
     Base.metadata.drop_all(engine)
