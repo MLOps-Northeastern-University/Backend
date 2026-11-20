@@ -187,7 +187,11 @@ class DosesSaved(BaseModel):
 
 class MessageOut(BaseModel):
     id: str = Field(examples=["msg_121"])
-    type: Literal["nudge", "review", "request_update", "appointment", "lab_result", "checkin_request"]
+    type: Literal["nudge", "review", "request_update", "appointment", "lab_result", "checkin_request", "patient"]
+    # Who wrote it: the care team, or the patient (their own replies, so the app shows the whole conversation)
+    sender: Literal["care_team", "patient"] = "care_team"
+    # The patient's messages only: the id the app sent it with
+    client_id: str | None = None
     created_at: datetime
     title: str
     body: str
@@ -197,6 +201,22 @@ class MessageOut(BaseModel):
 class MessageList(BaseModel):
     messages: list[MessageOut]
     has_more: bool
+
+
+class PatientMessageCreate(BaseModel):
+    """The patient writes to the care team from the app."""
+
+    model_config = {"extra": "forbid"}
+
+    client_id: ClientId
+    body: str = Field(min_length=1, max_length=1000, examples=["My hands shake more in the evening. Is that normal?"])
+
+    @field_validator("body")
+    @classmethod
+    def not_blank(cls, body: str) -> str:
+        if not body.strip():
+            raise ValueError("body can't be blank")
+        return body.strip()
 
 
 class LabOut(BaseModel):

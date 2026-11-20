@@ -57,6 +57,10 @@ ALTER TABLE patients ADD COLUMN IF NOT EXISTS affected_side VARCHAR(5), ADD COLU
 -- Doses: skipped as well as taken, the time they were due, and no time for a skipped one (2026-11-20)
 ALTER TABLE dose_events ADD COLUMN IF NOT EXISTS status VARCHAR(10) NOT NULL DEFAULT 'taken',
   ADD COLUMN IF NOT EXISTS scheduled_for TIMESTAMPTZ, ALTER COLUMN taken_at DROP NOT NULL;
+-- Messages: the patient can write back, and a message says who wrote it (2026-11-20)
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS sender VARCHAR(10) NOT NULL DEFAULT 'care_team',
+  ADD COLUMN IF NOT EXISTS client_id VARCHAR(128);
+CREATE INDEX IF NOT EXISTS ix_messages_client_id ON messages (client_id);
 ```
 
 ## Running tests
@@ -279,7 +283,8 @@ Every request except `/healthz` sends `Authorization: Bearer <Firebase ID token>
 | `POST /v1/me/predictions` | Patient app | Saves results of the model on the phone, up to 500 per call |
 | `POST /v1/me/watch-chunks` | Patient app | Saves about ten minutes of continuous wrist movement (Parkinson's only), checked against its sha256, and updates the hours it covers |
 | `GET /v1/me/wrist-hours?since=` | Patient app | Finished hours of wrist movement with the model's 7 inputs: the last one, or up to 24 from `since` |
-| `GET /v1/me/messages?after=` | Patient app | Messages from the care team newer than the given id, 50 at a time |
+| `GET /v1/me/messages?after=` | Patient app | The patient's thread newer than the given id, 50 at a time: the care team's messages and the patient's own (`sender`) |
+| `POST /v1/me/messages` | Patient app | The patient writes to the care team (`client_id`, `body` up to 1000 characters); the same `client_id` again returns the first copy |
 | `GET /v1/me/labs` | Patient app | Lab results |
 | `GET /v1/me/labs/{id}/file` | Patient app | A lab report as a PDF |
 | `POST /v1/me/requests` | Patient app | Asks for an appointment, an urgent appointment, or a call back |

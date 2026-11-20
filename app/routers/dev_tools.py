@@ -646,7 +646,7 @@ def to_phone_forms(db: Session, patient: Patient) -> str:
 
     messages = db.scalars(select(Message).where(Message.patient_id == pid).order_by(Message.id.desc()).limit(5)).all()
     message_rows = "".join(
-        f"<li>{e(public_id('msg', m.id))} {e(when(m.created_at))} <b>{e(m.type)}</b>: {e(m.title)}</li>"
+        f"<li>{e(public_id('msg', m.id))} {e(when(m.created_at))} <b>{e(m.type)}</b>: {e(m.title or m.body)}</li>"
         for m in messages
     ) or '<li class="muted">None</li>'
 

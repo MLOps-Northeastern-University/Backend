@@ -206,6 +206,11 @@ def first_answer_after(db: Session, patient_id: UUID, moment: datetime) -> datet
 
 def staff_message_view(db: Session, message: Message) -> ThreadMessage:
     sent_at = as_utc(message.created_at)
+    if message.sender == "patient":
+        return ThreadMessage(
+            id=f"msg_{message.id}", sender="patient", sender_name=patient_name(db.get(Patient, message.patient_id)),
+            kind="text", body=message.body, sent_at=sent_at, answered_at=None,
+        )
     if message.type == "checkin_request":
         return ThreadMessage(
             id=f"msg_{message.id}", sender="staff", sender_name="Care team", kind="check_in_request",
@@ -239,11 +244,14 @@ def thread_of(db: Session, patient: Patient) -> list[ThreadMessage]:
 
 
 def unread_count(db: Session, patient_id: UUID) -> int:
+    """What the patient sent (requests and messages) since the care team last read the thread."""
     read_at = db.scalar(select(StaffThreadRead.read_at).where(StaffThreadRead.patient_id == patient_id))
-    query = select(func.count(PatientRequest.id)).where(PatientRequest.patient_id == patient_id)
+    requests = select(func.count(PatientRequest.id)).where(PatientRequest.patient_id == patient_id)
+    messages = select(func.count(Message.id)).where(Message.patient_id == patient_id, Message.sender == "patient")
     if read_at is not None:
-        query = query.where(PatientRequest.created_at > read_at)
-    return db.scalar(query) or 0
+        requests = requests.where(PatientRequest.created_at > read_at)
+        messages = messages.where(Message.created_at > read_at)
+    return (db.scalar(requests) or 0) + (db.scalar(messages) or 0)
 
 
 def can_message(patient: Patient) -> bool:

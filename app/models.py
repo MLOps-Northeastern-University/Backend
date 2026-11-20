@@ -218,16 +218,21 @@ class Appointment(Base):
 
 
 class Message(Base):
-    """A note from the care team to the patient. The app sees the id as "msg_<n>"
-    and asks for the ones after the newest it has."""
+    """One message in the patient's thread: from the care team (a note, a nudge, an
+    update) or from the patient (a reply in the app). The app sees the id as
+    "msg_<n>" and asks for the ones after the newest it has."""
 
     __tablename__ = "messages"
 
     id: Mapped[int] = mapped_column(primary_key=True)
     patient_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("patients.id"), index=True)
 
-    # nudge, review, request_update, appointment, lab_result or checkin_request
+    # nudge, review, request_update, appointment, lab_result, checkin_request, or patient
     type: Mapped[str] = mapped_column(String(30))
+    # care_team or patient
+    sender: Mapped[str] = mapped_column(String(10), default="care_team", server_default="care_team")
+    # The app's id for a patient's message, so sending it again saves it once
+    client_id: Mapped[str | None] = mapped_column(String(128), index=True)
     title: Mapped[str] = mapped_column(String(200))
     body: Mapped[str] = mapped_column(String(2000))
     # None, or {"open": "checkin"} to make the app ask for a check-in

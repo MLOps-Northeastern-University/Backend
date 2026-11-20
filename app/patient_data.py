@@ -67,6 +67,8 @@ def message_view(message: Message) -> MessageOut:
         title=message.title,
         body=message.body,
         action=message.action,
+        sender=message.sender or "care_team",
+        client_id=message.client_id,
     )
 
 

@@ -53,6 +53,8 @@ from app.schemas import (
     EnrollResponse,
     LabList,
     MessageList,
+    MessageOut,
+    PatientMessageCreate,
     ModelList,
     ModelStatusUpload,
     PredictionUpload,
@@ -386,9 +388,10 @@ def get_messages(
     enrollment: Enrollment = Depends(current_enrollment),
     db: Session = Depends(get_db),
 ):
-    """Messages from the care team, oldest first, at most 50 at a time. With
-    after, only the newer ones, and has_more says whether to ask again.
-    Without it, the newest 50."""
+    """The patient's thread, oldest first, at most 50 at a time: the care team's
+    messages and the patient's own (sender tells them apart). With after, only
+    the newer ones, and has_more says whether to ask again. Without it, the
+    newest 50."""
     after_number = parse_public_id("msg", after)
     query = select(Message).where(Message.patient_id == enrollment.patient_id)
 
@@ -403,6 +406,45 @@ def get_messages(
         messages=[message_view(m) for m in rows[:MESSAGES_PER_CALL]],
         has_more=len(rows) > MESSAGES_PER_CALL,
     )
+
+
+@router.post(
+    "/me/messages",
+    status_code=status.HTTP_201_CREATED,
+    response_model=MessageOut,
+    responses={**PATIENT_ERRORS, 200: {"model": MessageOut, "description": "Sent before: the first copy"}},
+)
+def send_patient_message(
+    body: PatientMessageCreate,
+    response: Response,
+    enrollment: Enrollment = Depends(current_enrollment),
+    db: Session = Depends(get_db),
+):
+    """The patient writes to the care team. It shows in the care portal's thread
+    as unread, and comes back in GET /v1/me/messages with sender "patient". The
+    same client_id sent again returns the first copy with 200."""
+    earlier = db.scalar(
+        select(Message).where(
+            Message.patient_id == enrollment.patient_id,
+            Message.sender == "patient",
+            Message.client_id == body.client_id,
+        )
+    )
+    if earlier is None:
+        earlier = Message(
+            patient_id=enrollment.patient_id,
+            type="patient",
+            sender="patient",
+            client_id=body.client_id,
+            title="",
+            body=body.body,
+            action=None,
+        )
+        db.add(earlier)
+        db.commit()
+    else:
+        response.status_code = status.HTTP_200_OK
+    return message_view(earlier)
 
 
 
