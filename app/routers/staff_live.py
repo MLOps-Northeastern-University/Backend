@@ -33,6 +33,7 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app import push
 from app.auth import current_staff
 from app.db import get_db
 from app.model_metrics import OFF_CUTOFF, newest_per_hour, off_risk
@@ -436,6 +437,7 @@ def send_message(
     message = Message(patient_id=patient.id, type="review", title=f"{STAFF_TITLE}{staff_name(staff)}"[:200], body=body.body)
     db.add(message)
     db.commit()
+    push.notify(patient.enrollment, push.NEW_MESSAGE)
     return staff_message_view(db, message)
 
 
@@ -472,6 +474,7 @@ def request_check_in(patient_id: UUID, staff: dict = Depends(current_staff), db:
     )
     db.add(message)
     db.commit()
+    push.notify(patient.enrollment, push.CHECKIN_REQUESTED)
     return staff_message_view(db, message)
 
 

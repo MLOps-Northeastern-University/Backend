@@ -235,3 +235,19 @@ def test_the_doctors_are_the_patients_doctors_and_who_is_booked(client):
     client.post(f"/v1/staff/patients/{maria}/appointments", json={"start": at(next_weekday(), 11), "with_whom": "Dr Okafor"},
                 headers=DOCTOR)
     assert client.get("/v1/staff/doctors", headers=NURSE).json()["doctors"] == ["Dr Okafor", "Dr Rivera"]
+
+
+def test_the_phone_is_woken_when_the_care_team_changes_something(client, pushes):
+    maria = enrolled_patient(client)
+    # Without a push token, nothing is sent
+    client.post(f"/v1/staff/patients/{maria}/messages", json={"body": "Hello"}, headers=DOCTOR)
+    assert pushes == []
+
+    assert client.post("/v1/me/push-token", json={"push_token": "fcm-token-1234567890"}, headers=PHONE).status_code == 204
+    client.post(f"/v1/staff/patients/{maria}/messages", json={"body": "How are the mornings?"}, headers=DOCTOR)
+    apt = client.post(f"/v1/staff/patients/{maria}/appointments", json={"start": at(next_weekday(), 11)}, headers=DOCTOR).json()
+    client.post(f"/v1/staff/patients/{maria}/appointments/{apt['appointment_id']}/cancel", headers=DOCTOR)
+    client.post(f"/v1/staff/patients/{maria}/check-in-requests", headers=DOCTOR)
+    assert [(token, kind) for _, token, kind in pushes] == [
+        ("fcm-token-1234567890", "new_message"), ("fcm-token-1234567890", "care_plan_changed"),
+        ("fcm-token-1234567890", "care_plan_changed"), ("fcm-token-1234567890", "checkin_requested")]

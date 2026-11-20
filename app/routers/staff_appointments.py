@@ -29,6 +29,7 @@ from pydantic import AwareDatetime, BaseModel, Field, field_validator, model_val
 from sqlalchemy import case, select
 from sqlalchemy.orm import Session
 
+from app import push
 from app.auth import current_staff
 from app.config import settings
 from app.db import get_db
@@ -348,6 +349,7 @@ def answer_request(
     row.note = body.note
     row.updated_at = utc_now()
     db.commit()
+    push.notify(patient.enrollment, push.CARE_PLAN_CHANGED)
     return request_out(db, row, patient)
 
 
@@ -395,6 +397,7 @@ def new_appointment(
     patient = get_patient(db, patient_id)
     row = book(db, patient, body, staff)
     db.commit()
+    push.notify(patient.enrollment, push.CARE_PLAN_CHANGED)
     return appointment_out(db, row, patient)
 
 
@@ -438,6 +441,7 @@ def change_appointment(
         row.type, row.video_url, row.location = "in_person", None, place or team.get("hospital")
     refuse_clash(db, row.with_whom, as_utc(row.start), as_utc(row.end), ignore=row.id)
     db.commit()
+    push.notify(patient.enrollment, push.CARE_PLAN_CHANGED)
     return appointment_out(db, row, patient)
 
 
@@ -454,6 +458,7 @@ def cancel_appointment(
     row = own_appointment(db, patient, appointment_id)
     row.status = "cancelled"
     db.commit()
+    push.notify(patient.enrollment, push.CARE_PLAN_CHANGED)
     return appointment_out(db, row, patient)
 
 

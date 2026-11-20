@@ -34,6 +34,10 @@ class Settings(BaseSettings):
     clinic_closes: str = "17:00"
     booking_slot_minutes: int = 30
 
+    # Wake the patient's phone (Firebase Cloud Messaging) when the care team changes something. Needs the
+    # Firebase key (FIREBASE_CREDENTIALS) and a phone that sent its push token.
+    push_enabled: bool = True
+
     # How long the one-time code on the discharge sheet stays valid.
     code_valid_hours: int = 72
 

@@ -32,6 +32,22 @@ from app.main import app
 
 
 @pytest.fixture(autouse=True)
+def pushes(monkeypatch):
+    """Pushes are recorded, never sent to Firebase, and sent at once instead of on a thread."""
+    from app import push
+
+    sent: list[tuple[str, str, str]] = []
+
+    class Now:
+        def submit(self, fn, *args):
+            fn(*args)
+
+    monkeypatch.setattr(push, "_pool", Now())
+    monkeypatch.setattr(push, "deliver", lambda enrollment_id, token, kind: sent.append((enrollment_id, token, kind)))
+    return sent
+
+
+@pytest.fixture(autouse=True)
 def no_clinic_from_env(monkeypatch):
     """The laptop's .env may name a clinic; tests start with none, and set one when they need it."""
     from app.config import settings

@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, contains_eager
 
+from app import push
 from app.auth import current_staff
 from app.db import get_db
 from app.enrollment import create_patient_with_code
@@ -200,6 +201,7 @@ def update_patient(
     for field, value in changes.items():
         setattr(patient, field, value)
     db.commit()
+    push.notify(patient.enrollment, push.CARE_PLAN_CHANGED)
     return get_patient(patient_id, staff, db)
 
 
@@ -234,4 +236,7 @@ def set_prescription(
     if db.get(Patient, patient_id) is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No patient with this ID.")
 
-    return replace_prescription(db, patient_id, body.medicines, prescribed_by=staff["uid"])
+    medicines = replace_prescription(db, patient_id, body.medicines, prescribed_by=staff["uid"])
+    patient = db.get(Patient, patient_id)
+    push.notify(patient.enrollment if patient else None, push.CARE_PLAN_CHANGED)
+    return medicines
