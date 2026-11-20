@@ -5,6 +5,7 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.config import settings
 from app.models import (
     Appointment,
     Enrollment,
@@ -57,6 +58,17 @@ def appointment_view(appointment: Appointment) -> dict:
         "video_url": appointment.video_url,
         "status": appointment.status,
     }
+
+
+def care_team_for(enrollment: Enrollment) -> list[dict]:
+    """The care team the app shows: the patient's own entry (their doctor, set at registration or on the
+    /dev page), with the clinic's name, phone and hours from the settings where the entry has none. Empty
+    when there is nothing to show."""
+    own = dict((enrollment.care_team or [{}])[0] or {})
+    clinic = {"hospital": settings.clinic_name, "clinic_phone": settings.clinic_phone, "hours": settings.clinic_hours}
+    team = {key: own.get(key) or clinic.get(key) for key in ("doctor", "hospital", "clinic_phone", "hours")}
+    team = {key: value for key, value in team.items() if value}
+    return [team] if team else []
 
 
 def message_view(message: Message) -> MessageOut:

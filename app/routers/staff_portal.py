@@ -63,6 +63,11 @@ def create_patient(
         affected_side=body.affected_side,
         dbs=body.dbs,
     )
+    # A doctor who registers the patient is their doctor in the app. A nurse is not, and an email is not a
+    # name to show a patient; the clinic's name, phone and hours come from the settings (care_team_for).
+    if staff.get("role") == "doctor" and staff.get("name"):
+        patient.enrollment.care_team = [{"doctor": staff["name"]}]
+        db.commit()
     return CreatePatientResponse(
         patient_id=patient.id,
         one_time_code=code,

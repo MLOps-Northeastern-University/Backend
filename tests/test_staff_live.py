@@ -84,6 +84,22 @@ def test_staff_message_reaches_the_phone_and_the_patients_request_reaches_the_in
     assert client.get("/v1/staff/inbox", headers=STAFF).json()["conversations"][0]["unread_count"] == 0
 
 
+def test_care_plan_has_the_clinic_and_the_doctor_who_registered_the_patient(client, monkeypatch):
+    monkeypatch.setattr(settings, "clinic_name", "MedNova Movement Disorders Clinic")
+    monkeypatch.setattr(settings, "clinic_phone", "+1 617 555 0142")
+    monkeypatch.setattr(settings, "clinic_hours", "Mon to Fri, 9 am to 5 pm")
+    enrolled_patient(client)   # registered by Dr Rivera
+    team = client.get("/v1/me/care-plan", headers=PHONE).json()["care_team"]
+    assert team == [{"doctor": "Dr Rivera", "hospital": "MedNova Movement Disorders Clinic",
+                     "clinic_phone": "+1 617 555 0142", "hours": "Mon to Fri, 9 am to 5 pm"}]
+
+
+def test_a_nurse_who_registers_is_not_the_doctor_and_no_clinic_means_no_care_team(client):
+    created = client.post("/v1/staff/patients", json=NEW_PATIENT, headers=NURSE).json()
+    client.post("/v1/enroll", json={"code": created["one_time_code"]}, headers=PHONE)
+    assert client.get("/v1/me/care-plan", headers=PHONE).json()["care_team"] == []
+
+
 def test_patient_and_care_team_chat_both_ways(client):
     patient_id = enrolled_patient(client)
     client.post(f"/v1/staff/patients/{patient_id}/messages", json={"body": "How are the mornings?"}, headers=STAFF)

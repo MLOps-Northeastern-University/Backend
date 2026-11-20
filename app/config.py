@@ -21,6 +21,14 @@ class Settings(BaseSettings):
     # Only used by scripts/get_firebase_token.py for testing.
     firebase_web_api_key: str | None = None
 
+    # The clinic the app's Get help and Care tab show: its name, the number to call, and when
+    # someone answers. Set once for the deployment; a patient's own care team entry wins.
+    # In .env: CLINIC_NAME="MedNova Movement Disorders Clinic", CLINIC_PHONE="+1 617 555 0142",
+    # CLINIC_HOURS="Mon to Fri, 9 am to 5 pm"
+    clinic_name: str | None = None
+    clinic_phone: str | None = None
+    clinic_hours: str | None = None
+
     # How long the one-time code on the discharge sheet stays valid.
     code_valid_hours: int = 72
 
