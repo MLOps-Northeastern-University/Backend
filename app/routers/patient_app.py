@@ -323,8 +323,9 @@ def upload_doses(
     enrollment: Enrollment = Depends(current_enrollment),
     db: Session = Depends(get_db),
 ):
-    """Save when the patient took their medicines. The name and dose come from
-    the prescription, so the phone sends only which medicine and when."""
+    """Save the doses the patient logged: taken (and when), or skipped. The name and
+    dose come from the prescription, so the phone sends only which medicine and when.
+    The same client_id again corrects the dose, or with status "undone" removes it."""
     sent_ids = {dose.medicine_id for dose in body.doses}
 
     # Which of these medicines were prescribed to this patient (now or earlier)
@@ -341,21 +342,35 @@ def upload_doses(
             status.HTTP_422_UNPROCESSABLE_CONTENT, "One or more medicines aren't on this patient's prescription."
         )
 
-    # Doses sent before count as saved, but are stored only once
-    seen = stored_client_ids(db, DoseEvent, enrollment.patient_id, (dose.client_id for dose in body.doses))
-    for dose in body.doses:
-        if dose.client_id and dose.client_id in seen:
-            continue
-        if dose.client_id:
-            seen.add(dose.client_id)
-        db.add(
-            DoseEvent(
-                patient_id=enrollment.patient_id,
-                client_id=dose.client_id,
-                medicine_id=dose.medicine_id,
-                taken_at=dose.taken_at,
-            )
+    # A dose is stored once per client_id: sent again, it replaces what was stored (a corrected
+    # time, skipped then taken), and "undone" removes it. In order, so the last word wins.
+    ids = {dose.client_id for dose in body.doses if dose.client_id}
+    stored = {
+        row.client_id: row
+        for row in db.scalars(
+            select(DoseEvent).where(DoseEvent.patient_id == enrollment.patient_id, DoseEvent.client_id.in_(ids))
         )
+    } if ids else {}
+    for dose in body.doses:
+        row = stored.get(dose.client_id) if dose.client_id else None
+        if dose.status == "undone":
+            if row is not None:
+                if row in db.new:
+                    db.expunge(row)   # added earlier in this batch, not written yet
+                else:
+                    db.delete(row)
+                del stored[dose.client_id]
+            continue
+        if row is None:
+            row = DoseEvent(patient_id=enrollment.patient_id, client_id=dose.client_id)
+            db.add(row)
+            if dose.client_id:
+                stored[dose.client_id] = row
+        row.medicine_id = dose.medicine_id
+        row.status = dose.status
+        row.taken_at = dose.taken_at
+        row.scheduled_for = dose.scheduled_for
+        row.received_at = utc_now()
     db.commit()
     return DosesSaved(saved=len(body.doses))
 

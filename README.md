@@ -49,6 +49,16 @@ uvicorn app.main:app --reload
 
 Open <http://127.0.0.1:8000/docs> to see and try every endpoint.
 
+`create_tables` makes the tables that are missing but doesn't change existing ones. A database made before these changes needs them added by hand (`docker compose exec db psql -U mednova -d mednova`), once:
+
+```sql
+-- The patient's more affected side and DBS (2026-11-18)
+ALTER TABLE patients ADD COLUMN IF NOT EXISTS affected_side VARCHAR(5), ADD COLUMN IF NOT EXISTS dbs BOOLEAN;
+-- Doses: skipped as well as taken, the time they were due, and no time for a skipped one (2026-11-20)
+ALTER TABLE dose_events ADD COLUMN IF NOT EXISTS status VARCHAR(10) NOT NULL DEFAULT 'taken',
+  ADD COLUMN IF NOT EXISTS scheduled_for TIMESTAMPTZ, ALTER COLUMN taken_at DROP NOT NULL;
+```
+
 ## Running tests
 
 Tests use their own database, wiped before every test, so they never touch your local data. Firebase isn't called; each test sets who is signed in.
@@ -264,7 +274,7 @@ Every request except `/healthz` sends `Authorization: Bearer <Firebase ID token>
 | `GET /v1/me/care-plan` | Patient app | The patient's conditions, condition packs, medicines, care team, appointments, and settings |
 | `POST /v1/me/recordings` | Patient app | Saves one watch movement task (accelerometer samples) |
 | `POST /v1/me/responses` | Patient app | Saves one condition's check-in answers, with the hour they describe (`period_start`) |
-| `POST /v1/me/doses` | Patient app | Saves when the patient took each medicine |
+| `POST /v1/me/doses` | Patient app | Saves each dose the patient logged: taken (at the time they say) or skipped. The same `client_id` again corrects it; `status: "undone"` removes it. Only taken doses reach the model, the timeline and adherence |
 | `POST /v1/me/readings` | Patient app | Saves health readings (steps, heart rate, sleep, glucose, blood pressure, weight, ...), up to 500 per call, and lists the ones it rejected |
 | `POST /v1/me/predictions` | Patient app | Saves results of the model on the phone, up to 500 per call |
 | `POST /v1/me/watch-chunks` | Patient app | Saves about ten minutes of continuous wrist movement (Parkinson's only), checked against its sha256, and updates the hours it covers |

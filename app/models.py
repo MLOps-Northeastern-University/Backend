@@ -175,8 +175,9 @@ class Prescription(Base):
 
 
 class DoseEvent(Base):
-    """The patient took one dose of a medicine. Name and dose come from the
-    prescription row, so the patient only reports which medicine and when."""
+    """One dose the patient logged: taken, or skipped. Name and dose come from the
+    prescription row, so the patient only reports which medicine and when. A dose
+    the patient didn't log (missed) isn't here."""
 
     __tablename__ = "dose_events"
     __table_args__ = (UniqueConstraint("patient_id", "client_id"),)
@@ -187,7 +188,12 @@ class DoseEvent(Base):
     client_id: Mapped[str | None] = mapped_column(String(CLIENT_ID_LENGTH))
     medicine_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("prescriptions.id"), index=True)
 
-    taken_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    # "taken" or "skipped". Only taken doses reach the model, the timeline and adherence.
+    status: Mapped[str] = mapped_column(String(10), default="taken", server_default="taken")
+    # When the patient took it, as they said (they may log it later); empty when skipped
+    taken_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # When it was due, from the phone's schedule; empty for an extra dose
+    scheduled_for: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 

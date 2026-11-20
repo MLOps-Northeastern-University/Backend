@@ -179,7 +179,8 @@ def events_for(db: Session, patient: Patient, span: Span) -> pd.DataFrame:
     doses = db.execute(
         select(DoseEvent, Prescription)
         .join(Prescription, DoseEvent.medicine_id == Prescription.id)
-        .where(DoseEvent.patient_id == patient.id, DoseEvent.taken_at >= span.start, DoseEvent.taken_at < span.end)
+        .where(DoseEvent.patient_id == patient.id, DoseEvent.status == "taken",
+               DoseEvent.taken_at >= span.start, DoseEvent.taken_at < span.end)
     ).all()
     fixed_days = set()
     for dose, medicine in doses:

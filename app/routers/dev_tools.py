@@ -507,7 +507,8 @@ def page(p: str | None = None, note: str | None = None, db: Session = Depends(ge
             for a in newest(db, Alert, sid, Alert.created_at)
         ]
         doses = [
-            [e(when(d.received_at)), e(medicine_names.get(d.medicine_id, d.medicine_id)), e(when(d.taken_at))]
+            [e(when(d.received_at)), e(medicine_names.get(d.medicine_id, d.medicine_id)),
+             e(when(d.taken_at) if d.status == "taken" else d.status)]
             for d in newest(db, DoseEvent, sid)
         ]
         predictions = [

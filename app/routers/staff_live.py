@@ -319,7 +319,8 @@ def dose_slots(db: Session, patient_id: UUID, day: date, tz: ZoneInfo, now: date
     ).all()
     taken = db.scalars(
         select(DoseEvent).where(
-            DoseEvent.patient_id == patient_id, DoseEvent.taken_at >= start, DoseEvent.taken_at < end
+            DoseEvent.patient_id == patient_id, DoseEvent.status == "taken",
+            DoseEvent.taken_at >= start, DoseEvent.taken_at < end,
         ).order_by(DoseEvent.taken_at)
     ).all()
     unused = list(taken)

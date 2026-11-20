@@ -152,11 +152,27 @@ class ResponseSaved(BaseModel):
 
 
 class Dose(BaseModel):
-    """The patient took one dose. Which medicine, by its id from the care plan."""
+    """One dose the patient logged. Which medicine, by its id from the care plan.
+    Sent again with the same client_id, it replaces the first: a corrected time,
+    taken after all, or with status "undone", removed."""
 
     medicine_id: UUID
     client_id: ClientId | None = None
-    taken_at: datetime = Field(examples=[1760900000])
+    status: Literal["taken", "skipped", "undone"] = "taken"
+    # When they took it, as the patient says: they may log it later than they took it
+    taken_at: datetime | None = Field(default=None, examples=[1760900000])
+    # When it was due; empty for an extra dose
+    scheduled_for: datetime | None = None
+
+    @model_validator(mode="after")
+    def needs_what_it_says(self):
+        if self.status == "taken" and self.taken_at is None:
+            raise ValueError("A taken dose needs taken_at.")
+        if self.status == "undone" and not self.client_id:
+            raise ValueError("Undoing a dose needs the client_id it was sent with.")
+        if self.status != "taken":
+            self.taken_at = None
+        return self
 
 
 class DoseUpload(BaseModel):

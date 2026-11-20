@@ -134,7 +134,8 @@ def test_monitoring_shows_what_the_phone_sent(client):
          "made_at": now.isoformat(), "hour_start": hour.isoformat(), "output": [0.9]},
     ]})
     client.post("/v1/me/doses", headers=PHONE, json={"doses": [
-        {"medicine_id": medicine_id, "client_id": "d1", "taken_at": now.isoformat()},
+        # In the scored hour, so the day looked up below has it even just after midnight
+        {"medicine_id": medicine_id, "client_id": "d1", "taken_at": (hour + timedelta(minutes=30)).isoformat()},
     ]})
 
     summary = client.get(f"/v1/staff/patients/{patient_id}/monitoring/summary", headers=STAFF).json()
