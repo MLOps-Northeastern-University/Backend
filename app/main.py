@@ -9,12 +9,20 @@ from app.routers import patient_app, staff_live, staff_portal
 log = logging.getLogger("uvicorn.error")
 
 app = FastAPI(title="MedNova API", version="0.3.0")
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=settings.cors_origins,
-    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
-    allow_headers=["Authorization", "Content-Type", "If-None-Match"],
-)
+
+# Lets the care portal, a web page on another address, call the API from the
+# browser. Only the listed addresses are allowed. Sign-in is a bearer token in
+# the Authorization header, not a cookie, so credentials stay off. The phone
+# isn't a browser and is unaffected. If-None-Match: the portal's live refresh
+# asks whether anything changed.
+if settings.cors_origins:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.cors_origins,
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+        allow_headers=["Authorization", "Content-Type", "If-None-Match"],
+        max_age=600,
+    )
 app.include_router(patient_app.router)
 app.include_router(staff_portal.router)
 app.include_router(staff_live.router)

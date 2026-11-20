@@ -49,3 +49,6 @@ Thumbs.db
 
 .pytest_cache/
 scripts/.simulate_stream.json
+
+# Scoring's local copies: the model bundle, harnet10's weights (never in git: its licence), the feature cache
+.scoring-cache/

@@ -150,3 +150,49 @@ def test_prescription_for_unknown_patient_is_404(client, sign_in, nurse_user):
     response = client.put(f"/v1/staff/patients/{uuid.uuid4()}/prescription", json=PRESCRIPTION)
 
     assert response.status_code == 404
+
+
+# ---- Parkinson's: the side it affects more, and DBS ------------------------------------------
+
+PARKINSONS_PATIENT = {**NEW_PATIENT, "conditions": ["parkinsons"]}
+
+
+def test_a_parkinsons_patient_can_be_created_with_side_and_dbs(client, sign_in, nurse_user):
+    sign_in(nurse_user)
+    body = {**PARKINSONS_PATIENT, "affected_side": "right", "dbs": False}
+    patient_id = client.post("/v1/staff/patients", json=body).json()["patient_id"]
+
+    detail = client.get(f"/v1/staff/patients/{patient_id}").json()
+
+    assert (detail["affected_side"], detail["dbs"]) == ("right", False)
+
+
+def test_side_and_dbs_are_optional_and_can_be_set_later(client, sign_in, nurse_user):
+    sign_in(nurse_user)
+    patient_id = client.post("/v1/staff/patients", json=PARKINSONS_PATIENT).json()["patient_id"]
+    assert client.get(f"/v1/staff/patients/{patient_id}").json()["affected_side"] is None
+
+    response = client.patch(f"/v1/staff/patients/{patient_id}", json={"affected_side": "left"})
+    assert response.status_code == 200
+    assert (response.json()["affected_side"], response.json()["dbs"]) == ("left", None)
+
+    response = client.patch(f"/v1/staff/patients/{patient_id}", json={"dbs": True})
+    assert (response.json()["affected_side"], response.json()["dbs"]) == ("left", True)   # left unchanged
+
+
+def test_a_side_must_be_left_or_right(client, sign_in, nurse_user):
+    sign_in(nurse_user)
+    response = client.post("/v1/staff/patients", json={**PARKINSONS_PATIENT, "affected_side": "both"})
+    assert response.status_code == 422
+
+
+def test_updating_an_unknown_patient_is_404(client, sign_in, nurse_user):
+    sign_in(nurse_user)
+    response = client.patch(f"/v1/staff/patients/{uuid.uuid4()}", json={"dbs": True})
+    assert response.status_code == 404
+
+
+def test_a_patient_cannot_update_patients(client, sign_in, patient_user):
+    sign_in(patient_user)
+    response = client.patch(f"/v1/staff/patients/{uuid.uuid4()}", json={"dbs": True})
+    assert response.status_code == 403

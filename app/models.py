@@ -40,6 +40,13 @@ class Patient(Base):
     conditions: Mapped[list[str]] = mapped_column(JSON)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
+    # Parkinson's only, set by the care team; model inputs for the models that need them
+    # (app/scoring/inputs.py). The side Parkinson's affects more, left or right: the watch goes on
+    # that wrist, and the model reads every wrist as a left one. Whether they have deep brain
+    # stimulation. Empty for other conditions, or until set.
+    affected_side: Mapped[str | None] = mapped_column(String(5))
+    dbs: Mapped[bool | None] = mapped_column()
+
     # Firebase ID of the staff member who created this patient (empty for test scripts)
     created_by: Mapped[str | None] = mapped_column(String(128))
 

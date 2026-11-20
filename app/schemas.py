@@ -9,6 +9,9 @@ Condition = Literal["heart_failure", "type_2_diabetes", "hypertension", "parkins
 
 Sex = Literal["female", "male", "other"]
 
+# Parkinson's: the side it affects more (the watch's wrist)
+Side = Literal["left", "right"]
+
 # A time of day, 24-hour clock: "08:00", "20:30"
 TimeOfDay = Annotated[str, Field(pattern=r"^([01][0-9]|2[0-3]):[0-5][0-9]$")]
 
@@ -345,11 +348,23 @@ class CreatePatientRequest(BaseModel):
     sex: Sex
     conditions: list[Condition] = Field(min_length=1, max_length=3, examples=[["heart_failure"]])
     monitoring_days: int = Field(default=30, ge=1, le=90)
+    # Parkinson's: the side it affects more, and deep brain stimulation. Optional here, and can be
+    # set later (PATCH /v1/staff/patients/{id}); a model that needs them can't score the patient
+    # until they are.
+    affected_side: Side | None = None
+    dbs: bool | None = None
 
     @field_validator("conditions")
     @classmethod
     def remove_repeats(cls, conditions: list[str]) -> list[str]:
         return list(dict.fromkeys(conditions))
+
+
+class UpdatePatientRequest(BaseModel):
+    """What the care team can change after creating a patient. Fields left out stay as they are."""
+
+    affected_side: Side | None = None
+    dbs: bool | None = None
 
 
 class CreatePatientResponse(BaseModel):
@@ -391,6 +406,8 @@ class PatientDetail(BaseModel):
     conditions: list[str]
     created_at: datetime
     created_by: str | None
+    affected_side: Side | None = None
+    dbs: bool | None = None
 
     status: EnrollmentStatus
     code_expired: bool

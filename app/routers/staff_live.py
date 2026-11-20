@@ -260,17 +260,19 @@ def is_waking(moment: datetime, tz: ZoneInfo) -> bool:
 
 
 def scored_hours(db: Session, patient_id: UUID, start: datetime, end: datetime) -> list[tuple[datetime, float]]:
-    """(hour_start, off_risk) for each hour the phone scored, the newest score per hour."""
+    """(hour_start, off_risk) for each scored hour, the newest score per hour. The server's score
+    (the released model, app/scoring/) is used where an hour has one, else the phone's."""
     rows = db.scalars(
         select(Prediction).where(
             Prediction.patient_id == patient_id,
-            Prediction.source == "phone",
+            Prediction.source.in_(("phone", "server")),
             Prediction.hour_start >= start,
             Prediction.hour_start < end,
         )
     ).all()
     newest: dict[datetime, float] = {}
-    for p in newest_per_hour(rows):
+    # Phone first, then server, each oldest first, so the server's newest score wins its hour.
+    for p in sorted(newest_per_hour(rows), key=lambda p: (p.source == "server", as_utc(p.made_at or p.received_at))):
         risk = off_risk(p)
         if risk is not None and p.hour_start is not None:
             newest[as_utc(p.hour_start)] = risk

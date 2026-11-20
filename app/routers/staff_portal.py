@@ -19,6 +19,7 @@ from app.schemas import (
     PatientList,
     PatientSummary,
     PrescriptionUpdate,
+    UpdatePatientRequest,
 )
 
 router = APIRouter(prefix="/v1/staff", tags=["Care portal"])
@@ -59,6 +60,8 @@ def create_patient(
         conditions=body.conditions,
         monitoring_days=body.monitoring_days,
         created_by=staff["uid"],
+        affected_side=body.affected_side,
+        dbs=body.dbs,
     )
     return CreatePatientResponse(
         patient_id=patient.id,
@@ -151,6 +154,8 @@ def get_patient(
         conditions=patient.conditions,
         created_at=patient.created_at,
         created_by=patient.created_by,
+        affected_side=patient.affected_side,
+        dbs=patient.dbs,
         status=enrollment.status,
         code_expired=code_has_expired(enrollment),
         code_expires_at=enrollment.code_expires_at,
@@ -160,6 +165,28 @@ def get_patient(
         push_notifications_on=enrollment.push_token is not None,
         prescription=current_medicines(db, patient.id),
     )
+
+
+@router.patch(
+    "/patients/{patient_id}",
+    response_model=PatientDetail,
+    responses={**STAFF_ERRORS, 404: {"description": "No patient with this ID"}},
+)
+def update_patient(
+    patient_id: UUID,
+    body: UpdatePatientRequest,
+    staff: dict = Depends(current_staff),
+    db: Session = Depends(get_db),
+):
+    """Set what the care team knows later: for Parkinson's, the side it affects more and DBS.
+    Only the fields sent change. Returns the patient's page, as GET does."""
+    patient = db.get(Patient, patient_id)
+    if patient is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "No patient with this ID.")
+    for field, value in body.model_dump(exclude_unset=True).items():
+        setattr(patient, field, value)
+    db.commit()
+    return get_patient(patient_id, staff, db)
 
 
 @router.put(
