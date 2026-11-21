@@ -1,10 +1,40 @@
+import logging
+
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
-from app.routers import patient_app, staff_portal
+from app.config import settings
+from app.routers import patient_app, staff_live, staff_portal
 
-app = FastAPI(title="MedNova API", version="0.2.0")
+log = logging.getLogger("uvicorn.error")
+
+app = FastAPI(title="MedNova API", version="0.3.0")
+
+# Lets the care portal, a web page on another address, call the API from the
+# browser. Only the listed addresses are allowed. Sign-in is a bearer token in
+# the Authorization header, not a cookie, so credentials stay off. The phone
+# isn't a browser and is unaffected. If-None-Match: the portal's live refresh
+# asks whether anything changed.
+if settings.cors_origins:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.cors_origins,
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+        allow_headers=["Authorization", "Content-Type", "If-None-Match"],
+        max_age=600,
+    )
 app.include_router(patient_app.router)
 app.include_router(staff_portal.router)
+app.include_router(staff_live.router)
+
+if settings.dev_auth:
+    log.warning("DEV_AUTH is on: tokens starting with 'dev-' sign in without Firebase. Laptop only.")
+
+if settings.dev_tools:
+    from app.routers import dev_tools
+
+    log.warning("DEV_TOOLS is on: /dev has no sign-in. Laptop only.")
+    app.include_router(dev_tools.router)
 
 
 @app.get("/healthz", tags=["System"])

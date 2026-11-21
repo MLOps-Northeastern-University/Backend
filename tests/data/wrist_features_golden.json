@@ -1,0 +1,61 @@
+{
+ "source": "MLModel Data_Pipeline/scripts/features.py compute_hour_features with config/pipeline.yaml, run unchanged on the signals in tests/test_wrist_features.py. Regenerate with scripts/make_wrist_features_golden.py.",
+ "cases": [
+  {
+   "signal": "hour",
+   "seconds": 3600,
+   "features": {
+    "move_mean": 0.07140350520256684,
+    "move_std": 0.06514402460093824,
+    "move_p95": 0.1692753354506968,
+    "still_fraction": 0.12444444444444444,
+    "tremor_mean": 0.011190132079491977,
+    "tremor_p95": 0.01390287169585973,
+    "tremor_ratio": 0.15671684531097374,
+    "n_clipped": 0.0
+   }
+  },
+  {
+   "signal": "ten_minutes",
+   "seconds": 600,
+   "features": {
+    "move_mean": 0.07150941230304703,
+    "move_std": 0.06500845959280936,
+    "move_p95": 0.16872502586044266,
+    "still_fraction": 0.13,
+    "tremor_mean": 0.011242356665380508,
+    "tremor_p95": 0.01419718424425707,
+    "tremor_ratio": 0.15721506167239846,
+    "n_clipped": 0.0
+   }
+  },
+  {
+   "signal": "still",
+   "seconds": 600,
+   "features": {
+    "move_mean": 4.969884466350755e-10,
+    "move_std": 1.3563501952929093e-09,
+    "move_p95": 6.127713658803667e-10,
+    "still_fraction": 1.0,
+    "tremor_mean": 8.53018509428128e-15,
+    "tremor_p95": 5.159857005837134e-16,
+    "tremor_ratio": 1.7163749282374673e-05,
+    "n_clipped": 0.0
+   }
+  },
+  {
+   "signal": "clipped",
+   "seconds": 120,
+   "features": {
+    "move_mean": 0.2411604271491297,
+    "move_std": 0.43768380050015293,
+    "move_p95": 0.49875418017113105,
+    "still_fraction": 0.0,
+    "tremor_mean": 0.01895593538132457,
+    "tremor_p95": 0.015710244498822877,
+    "tremor_ratio": 0.07860300964553578,
+    "n_clipped": 99.0
+   }
+  }
+ ]
+}

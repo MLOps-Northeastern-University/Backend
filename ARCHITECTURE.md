@@ -67,6 +67,11 @@ _Owner: TBD · Decide by: TBD_
 **Decision:** _TBD_
 **Why:** —
 
+_Decided · Owner: Sam Selvaraj · Date: 2026-11-18_
+
+**Decision:** The model runs inside the Backend, as scoring jobs from the API's own image (`app/scoring/`; `scripts/score_hours.py` hourly, `scripts/check_drift.py` nightly), not in the request path. It scores with the version the MLModel registry's `active.json` names, fetched and checked against its manifest, with the MLModel pipelines' own code from the MLModel checkout in the image.
+**Why:** One service to deploy. Releases and rollbacks are the registry's: switching `active.json` changes the model the next run uses, with no Backend deploy. Running the pipelines' own code means live data is cut and scored exactly as in training, and any model family fits. Scoring is cheap on CPU (about 1.5 s for an hour of one patient's watch data).
+
 ## 5. Authentication
 
 _Owner: TBD · Decide by: TBD_

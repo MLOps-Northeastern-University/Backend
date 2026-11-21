@@ -1,10 +1,14 @@
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 
-from sqlalchemy import JSON, DateTime, ForeignKey, String
+from sqlalchemy import JSON, BigInteger, Date, DateTime, Float, ForeignKey, LargeBinary, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db import Base
+
+
+# Room for the app's longest client id: "dose:" + version + medicine uuid + date + time
+CLIENT_ID_LENGTH = 128
 
 
 def utc_now():
@@ -26,8 +30,22 @@ class Patient(Base):
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
     full_name: Mapped[str] = mapped_column(String(200))
     phone: Mapped[str] = mapped_column(String(30))
+    # What the patient may change from the app (PATCH /v1/me/profile), with the phone
+    preferred_name: Mapped[str | None] = mapped_column(String(120))
+    email: Mapped[str | None] = mapped_column(String(200))
+    profile_version: Mapped[int] = mapped_column(default=1)
+    # Age when enrolled, and sex. Both are model inputs, so they are required.
+    age: Mapped[int] = mapped_column()
+    sex: Mapped[str] = mapped_column(String(10))
     conditions: Mapped[list[str]] = mapped_column(JSON)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+    # Parkinson's only, set by the care team; model inputs for the models that need them
+    # (app/scoring/inputs.py). The side Parkinson's affects more, left or right: the watch goes on
+    # that wrist, and the model reads every wrist as a left one. Whether they have deep brain
+    # stimulation. Empty for other conditions, or until set.
+    affected_side: Mapped[str | None] = mapped_column(String(5))
+    dbs: Mapped[bool | None] = mapped_column()
 
     # Firebase ID of the staff member who created this patient (empty for test scripts)
     created_by: Mapped[str | None] = mapped_column(String(128))
@@ -62,4 +80,452 @@ class Enrollment(Base):
 
     monitoring_days: Mapped[int] = mapped_column(default=30)
 
+    # When and why monitoring ended (the patient stopped sharing, or the care team ended it)
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    end_reason: Mapped[str | None] = mapped_column(String(40))
+
+    # [{"doctor": ..., "hospital": ..., "clinic_phone": ..., "hours": ...}], shown on the app's Care tab
+    care_team: Mapped[list[dict] | None] = mapped_column(JSON)
+    # How the watch records, Parkinson's only: {"rate_hz": 100, "chunk_minutes": 10, ...}.
+    # Empty means the app's defaults.
+    watch_settings: Mapped[dict | None] = mapped_column(JSON)
+
+    # Which phone model this patient gets (app/phone_models.py). None means the
+    # pack's default, "" means none. The previous one can still be downloaded,
+    # so a phone mid-rollout or rolling back isn't stuck.
+    model_id: Mapped[str | None] = mapped_column(String(100))
+    previous_model_id: Mapped[str | None] = mapped_column(String(100))
+
     patient: Mapped[Patient] = relationship(back_populates="enrollment")
+
+
+class Recording(Base):
+    """One movement task recorded by the watch, e.g. finger to nose.
+
+    The raw accelerometer samples are kept in one JSON column: a 15-second
+    task at 50 Hz is 750 samples, small enough for one row.
+    """
+
+    __tablename__ = "recordings"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    patient_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("patients.id"), index=True)
+
+    device: Mapped[str] = mapped_column(String(30))
+    wrist: Mapped[str] = mapped_column(String(10))
+    side: Mapped[str] = mapped_column(String(20))
+    task: Mapped[str] = mapped_column(String(60))
+    task_start: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    task_end: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    sampling_rate_hz: Mapped[int] = mapped_column()
+
+    # [{"t": 1760900000.0, "x": 0.12, "y": -9.71, "z": 1.03}, ...]
+    samples: Mapped[list[dict]] = mapped_column(JSON)
+
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class QuestionnaireResponse(Base):
+    """One set of answers to a condition pack's check-in questions."""
+
+    __tablename__ = "responses"
+    __table_args__ = (UniqueConstraint("patient_id", "client_id"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    patient_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("patients.id"), index=True)
+    # The phone's own id for this item, so a repeated send is stored only once
+    client_id: Mapped[str | None] = mapped_column(String(CLIENT_ID_LENGTH))
+
+    # Which pack the questions came from, so answers stay readable if the pack changes
+    condition: Mapped[str] = mapped_column(String(40))
+    pack_version: Mapped[int] = mapped_column()
+
+    # {"kinesia": "Good", "fall": "No", ...}, keyed by the question ids in the pack
+    answers: Mapped[dict] = mapped_column(JSON)
+    # daily, care_team_request or patient: what made the patient answer
+    trigger: Mapped[str | None] = mapped_column(String(30))
+
+    answered_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    # The clock hour the answers describe (UTC, on the hour), for packs that ask
+    # about one hour, to match it with that hour's prediction and wrist features.
+    # Empty for questions about the whole day.
+    period_start: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    period_end: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class Prescription(Base):
+    """One medicine on a patient's prescription. A new prescription ends the
+    current rows (ended_at) and adds new ones, so the history is kept."""
+
+    __tablename__ = "prescriptions"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    patient_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("patients.id"), index=True)
+
+    name: Mapped[str] = mapped_column(String(200))
+    dose: Mapped[str] = mapped_column(String(100))
+    # Times of day to take it, in the patient's local time: ["08:00", "20:00"]
+    times: Mapped[list[str]] = mapped_column(JSON)
+
+    # Firebase ID of the staff member who prescribed it
+    prescribed_by: Mapped[str] = mapped_column(String(128))
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class DoseEvent(Base):
+    """The patient took one dose of a medicine. Name and dose come from the
+    prescription row, so the patient only reports which medicine and when."""
+
+    __tablename__ = "dose_events"
+    __table_args__ = (UniqueConstraint("patient_id", "client_id"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    patient_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("patients.id"), index=True)
+    # The phone's own id for this dose, like "dose:4:<medicine id>:2026-11-14:08:00"
+    client_id: Mapped[str | None] = mapped_column(String(CLIENT_ID_LENGTH))
+    medicine_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("prescriptions.id"), index=True)
+
+    taken_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+# ---------- Sent to the phone (care team side) ----------
+
+
+class Appointment(Base):
+    """A visit or video call, shown on the app's Care tab. The app sees the id as "apt_<n>"."""
+
+    __tablename__ = "appointments"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    patient_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("patients.id"), index=True)
+
+    start: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    end: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    type: Mapped[str] = mapped_column(String(20))  # in_person or video
+    with_whom: Mapped[str | None] = mapped_column(String(200))
+    location: Mapped[str | None] = mapped_column(String(300))
+    video_url: Mapped[str | None] = mapped_column(String(500))
+    status: Mapped[str] = mapped_column(String(20), default="confirmed")  # confirmed or cancelled
+
+
+class Message(Base):
+    """A note from the care team to the patient. The app sees the id as "msg_<n>"
+    and asks for the ones after the newest it has."""
+
+    __tablename__ = "messages"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    patient_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("patients.id"), index=True)
+
+    # nudge, review, request_update, appointment, lab_result or checkin_request
+    type: Mapped[str] = mapped_column(String(30))
+    title: Mapped[str] = mapped_column(String(200))
+    body: Mapped[str] = mapped_column(String(2000))
+    # None, or {"open": "checkin"} to make the app ask for a check-in
+    action: Mapped[dict | None] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class LabResult(Base):
+    """One lab test result, with the report as a PDF if there is one. The app sees the id as "lab_<n>"."""
+
+    __tablename__ = "labs"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    patient_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("patients.id"), index=True)
+
+    test_name: Mapped[str] = mapped_column(String(200))
+    value: Mapped[float | None] = mapped_column(Float)
+    unit: Mapped[str | None] = mapped_column(String(40))
+    reference_range: Mapped[str | None] = mapped_column(String(100))
+    flag: Mapped[str] = mapped_column(String(10), default="normal")  # low, normal or high
+    collected_on: Mapped[date] = mapped_column(Date)
+    note: Mapped[str | None] = mapped_column(String(1000))
+    file: Mapped[bytes | None] = mapped_column(LargeBinary)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+# ---------- Sent by the phone ----------
+
+
+class PatientRequest(Base):
+    """The patient asks for an appointment or a call back. The app sees the id as "req_<n>"."""
+
+    __tablename__ = "patient_requests"
+    __table_args__ = (UniqueConstraint("patient_id", "client_id"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    patient_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("patients.id"), index=True)
+    client_id: Mapped[str] = mapped_column(String(CLIENT_ID_LENGTH))
+
+    type: Mapped[str] = mapped_column(String(30))  # appointment, urgent_appointment or call_back
+    reason: Mapped[str] = mapped_column(String(500))
+    preferred_times: Mapped[list[str]] = mapped_column(JSON, default=list)
+
+    # open, scheduled, called_back or closed. The care team sets the note and appointment.
+    status: Mapped[str] = mapped_column(String(20), default="open")
+    note: Mapped[str | None] = mapped_column(String(500))
+    appointment_id: Mapped[int | None] = mapped_column(ForeignKey("appointments.id"))
+
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class ProfileChange(Base):
+    """What the patient changed in their profile from the app, for the care team to see."""
+
+    __tablename__ = "profile_changes"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    patient_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("patients.id"), index=True)
+    changes: Mapped[dict] = mapped_column(JSON)  # {"phone": "(617) 555-0199"}
+    version: Mapped[int] = mapped_column()
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class Reading(Base):
+    """One health reading from Health Connect or typed in: steps, heart rate,
+    sleep, glucose, blood pressure, weight and so on. Point readings have a
+    time; readings over a period (steps, heart rate, sleep) have a start and end.
+    The whole item is kept in payload, since each metric has its own fields."""
+
+    __tablename__ = "readings"
+    __table_args__ = (UniqueConstraint("patient_id", "client_id"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    patient_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("patients.id"), index=True)
+    client_id: Mapped[str | None] = mapped_column(String(CLIENT_ID_LENGTH))
+
+    metric: Mapped[str] = mapped_column(String(40))
+    time: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    start: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    end: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    payload: Mapped[dict] = mapped_column(JSON)
+
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class Prediction(Base):
+    """One result of the model, with what it was given: from the phone, or from
+    the server running the same model again to check the phone."""
+
+    __tablename__ = "predictions"
+    __table_args__ = (UniqueConstraint("patient_id", "client_id"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    patient_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("patients.id"), index=True)
+    client_id: Mapped[str | None] = mapped_column(String(CLIENT_ID_LENGTH))
+
+    model_id: Mapped[str] = mapped_column(String(100))
+    pack_id: Mapped[str | None] = mapped_column(String(40))
+    made_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # The hour the model scored, to match it with that hour's check-in and wrist
+    # features. Empty when the phone doesn't send it.
+    hour_start: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # phone, or server for the server's own run of the same model
+    source: Mapped[str] = mapped_column(String(10), default="phone")
+    output: Mapped[list | None] = mapped_column(JSON)
+    payload: Mapped[dict] = mapped_column(JSON)
+
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class WatchChunk(Base):
+    """Ten minutes or so of continuous wrist movement from the watch, as the
+    app packs it (CLA1 + gzip, int16 counts). The bytes stay in the database
+    for now; moving them to Cloud Storage only changes where data is kept."""
+
+    __tablename__ = "watch_chunks"
+    __table_args__ = (UniqueConstraint("patient_id", "client_id"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    patient_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("patients.id"), index=True)
+    # "watch:<start_ms>:<rate>:<samples>", the same for the same chunk
+    client_id: Mapped[str] = mapped_column(String(CLIENT_ID_LENGTH))
+
+    start: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    end: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    start_ms: Mapped[int] = mapped_column(BigInteger)
+    rate_hz: Mapped[int] = mapped_column()
+    units: Mapped[str] = mapped_column(String(10))
+    counts_per_g: Mapped[int] = mapped_column()
+    samples: Mapped[int] = mapped_column()
+    wrist: Mapped[str] = mapped_column(String(20))
+    worn_minutes: Mapped[int] = mapped_column()
+    format: Mapped[str] = mapped_column(String(20))
+    sha256: Mapped[str] = mapped_column(String(64))
+    data: Mapped[bytes] = mapped_column(LargeBinary)
+    # Average size of the movement in g, worked out on arrival (about 1 when still)
+    mean_magnitude_g: Mapped[float | None] = mapped_column(Float)
+
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class ModelStatus(Base):
+    """What the phone did with a model: active, failed its test cases, rolled back, and so on."""
+
+    __tablename__ = "model_statuses"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    patient_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("patients.id"), index=True)
+
+    model_id: Mapped[str] = mapped_column(String(100))
+    status: Mapped[str] = mapped_column(String(30))
+    reason: Mapped[str | None] = mapped_column(String(500))
+    previous_model_id: Mapped[str | None] = mapped_column(String(100))
+    app_version: Mapped[str | None] = mapped_column(String(30))
+    at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+# ---------- Model and monitoring ----------
+
+
+class WristHour(Base):
+    """One clock hour of one patient's wrist movement: the model's 7 inputs,
+    worked out from all of that hour's watch chunks with MLModel's feature maths
+    (app/wrist_features.py). The same unit and features as the COPS training
+    table. Worked out again each time a chunk for the hour arrives."""
+
+    __tablename__ = "wrist_hours"
+    __table_args__ = (UniqueConstraint("patient_id", "hour_start"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    patient_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("patients.id"), index=True)
+    hour_start: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    # As the watch settings name it, like most_affected
+    wrist: Mapped[str] = mapped_column(String(20))
+
+    chunk_count: Mapped[int] = mapped_column()
+    # Seconds of 100 Hz samples in the hour, and how many of them were not in a
+    # long still stretch (the watch off the wrist, see wrist_nonwear_minutes)
+    valid_seconds: Mapped[int] = mapped_column()
+    worn_seconds: Mapped[int] = mapped_column()
+    # Worn for at least half of valid_seconds. Empty with no samples to judge
+    worn: Mapped[bool | None] = mapped_column()
+    # Breaks between samples over 0.05 s, and samples past 8 g (MLModel's n_gaps, n_clipped)
+    n_gaps: Mapped[int] = mapped_column()
+    n_clipped: Mapped[int] = mapped_column()
+    # ok, insufficient_data (under 60 s of samples) or unsupported_rate (no 100 Hz chunks)
+    status: Mapped[str] = mapped_column(String(20))
+
+    # The model's inputs. Empty unless status is ok
+    move_mean: Mapped[float | None] = mapped_column(Float)
+    move_std: Mapped[float | None] = mapped_column(Float)
+    move_p95: Mapped[float | None] = mapped_column(Float)
+    still_fraction: Mapped[float | None] = mapped_column(Float)
+    tremor_mean: Mapped[float | None] = mapped_column(Float)
+    tremor_p95: Mapped[float | None] = mapped_column(Float)
+    tremor_ratio: Mapped[float | None] = mapped_column(Float)
+    feature_spec_version: Mapped[int] = mapped_column()
+
+    computed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class ModelVersion(Base):
+    """One model the phones can run, and how far it is rolled out. Training runs
+    and offline accuracy stay in MLflow; this is what the API needs to serve it."""
+
+    __tablename__ = "model_versions"
+    __table_args__ = (UniqueConstraint("family", "version"),)
+
+    # Like "parkinsons-risk-demo-v2". Predictions and model statuses use the same id.
+    model_id: Mapped[str] = mapped_column(String(100), primary_key=True)
+    # The versions of one model, named by the condition pack ("model": "parkinsons-risk")
+    family: Mapped[str] = mapped_column(String(60))
+    version: Mapped[int] = mapped_column()
+    pack_id: Mapped[str] = mapped_column(String(40))
+
+    # Which feature recipe the inputs need (the app's HourFeatures, MLModel's features.py)
+    feature_spec_version: Mapped[int] = mapped_column()
+    min_app_version: Mapped[str | None] = mapped_column(String(30))
+    # ["move_mean", ...], {"name": "off_risk", "nudge_above": 0.8}, and inputs with
+    # known answers that the phone checks before using the model
+    inputs: Mapped[list[str]] = mapped_column(JSON)
+    output: Mapped[dict] = mapped_column(JSON)
+    test_cases: Mapped[list[dict]] = mapped_column(JSON)
+    # What the training data's inputs looked like, one wrist, for drift checks:
+    # {"rows": 236, "features": {"move_mean": {"mean", "std", "edges", "shares"}}}.
+    # Exported with the model (models/<model_id>.stats.json). Empty without one
+    training_stats: Mapped[dict | None] = mapped_column(JSON)
+
+    # The file in the models folder for now, a Cloud Storage path later
+    tflite_path: Mapped[str] = mapped_column(String(500))
+    sha256: Mapped[str] = mapped_column(String(64))
+    size_bytes: Mapped[int] = mapped_column(BigInteger)
+
+    # candidate: registered, no phone gets it
+    # canary:    rollout_percent of the family's patients get it
+    # active:    everyone else gets it
+    # retired:   no phone gets it any more
+    status: Mapped[str] = mapped_column(String(20), default="candidate")
+    rollout_percent: Mapped[int] = mapped_column(default=0)
+
+    # The registered model's version in MLflow, where its training run is
+    mlflow_model_version: Mapped[str | None] = mapped_column(String(20))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    # Firebase ID of the staff member who changed the rollout
+    rolled_out_by: Mapped[str | None] = mapped_column(String(128))
+    rolled_out_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class ModelMetric(Base):
+    """One number about the model in use for one night (a UTC day), overall or
+    for one group of patients, written by scripts/compute_model_metrics.py. It
+    holds no patient IDs, so it can stay after patient data is deleted."""
+
+    __tablename__ = "model_metrics"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    night: Mapped[date] = mapped_column(Date, index=True)
+    # Empty for numbers about the data rather than one model, like worn_hour_share
+    model_id: Mapped[str | None] = mapped_column(String(100))
+    # Like off_recall, nudge_rate or psi_move_mean
+    name: Mapped[str] = mapped_column(String(60))
+    # all, or a group like sex=female or age_group=65+. Groups under 5 patients aren't written
+    slice: Mapped[str] = mapped_column(String(100), default="all")
+    value: Mapped[float | None] = mapped_column(Float)
+    # How many rows the value comes from (predictions, hour pairs, wrist hours, ...)
+    count: Mapped[int] = mapped_column()
+    # More about the value, like the confusion matrix and the cut-off
+    details: Mapped[dict | None] = mapped_column(JSON)
+
+    computed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class Alert(Base):
+    """Something the care team must act on, open until someone reviews it. For
+    now a pack's safety rule set off by a check-in, like FALL_REPORTED."""
+
+    __tablename__ = "alerts"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    patient_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("patients.id"), index=True)
+
+    # safety_rule for now; later a risk tier that rose, or watch data that stopped
+    kind: Mapped[str] = mapped_column(String(30))
+    # The pack rule that fired, like FALL_REPORTED
+    rule_id: Mapped[str | None] = mapped_column(String(60))
+    reason: Mapped[str] = mapped_column(String(500))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+    # open or reviewed, with the Firebase ID of the staff member who reviewed it
+    status: Mapped[str] = mapped_column(String(20), default="open")
+    reviewed_by: Mapped[str | None] = mapped_column(String(128))
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class StaffThreadRead(Base):
+    """When the care team last read a patient's conversation in the care portal,
+    so the inbox can count what the patient sent since. One row per patient:
+    the care team shares one inbox."""
+
+    __tablename__ = "staff_thread_reads"
+
+    patient_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("patients.id"), primary_key=True)
+    read_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    read_by: Mapped[str | None] = mapped_column(String(128))

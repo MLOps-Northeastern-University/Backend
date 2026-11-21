@@ -8,7 +8,11 @@ import os
 
 import pytest
 
-test_database_url = os.environ.get("TEST_DATABASE_URL")
+test_database_url = os.environ.get(
+    "TEST_DATABASE_URL",
+    "postgresql+psycopg://mednova:mednova_dev@localhost:5432/mednova_test",
+)
+
 if not test_database_url:
     pytest.exit(
         "Set TEST_DATABASE_URL to an empty test database first (see README).",
@@ -16,6 +20,8 @@ if not test_database_url:
     )
 os.environ["DATABASE_URL"] = test_database_url
 os.environ.setdefault("SECRET_KEY", "test-only-secret-key")
+# The care portal's local address, so tests/test_cors.py can check the browser rules
+os.environ["CORS_ORIGINS"] = '["http://localhost:5173"]'
 
 from fastapi.testclient import TestClient
 

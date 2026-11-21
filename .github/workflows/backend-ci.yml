@@ -58,16 +58,27 @@ jobs:
     env:
       TEST_DATABASE_URL: postgresql+psycopg://mednova:mednova_dev@localhost:5432/mednova_test
       SECRET_KEY: ci-only-secret-key
+      # The scoring tests run the MLModel pipelines' own code (app/scoring/pipelines.py).
+      MLMODEL_DIR: MLModel
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
+      - name: Check out MLModel, for the scoring tests
+        uses: actions/checkout@v4
+        with:
+          repository: MLOps-Northeastern-University/MLModel
+          path: MLModel
+
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
           cache: pip
 
+      # PyTorch's CPU build first, for the scoring: the default Linux build pulls in GBs of CUDA.
       - name: Install packages
-        run: pip install -r requirements.txt -r requirements-dev.txt
+        run: |
+          pip install torch==2.12.1 --index-url https://download.pytorch.org/whl/cpu
+          pip install -r requirements.txt -r requirements-dev.txt -r requirements-scoring.txt
 
       - name: Run tests (pytest)
         run: pytest -v

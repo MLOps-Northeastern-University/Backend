@@ -28,6 +28,7 @@ httpx==0.28.1
 hyperframe==6.1.0
 idna==3.20
 msgpack==1.2.3
+numpy==2.5.4
 opentelemetry-api==1.45.1
 proto-plus==1.29.0
 protobuf==7.36.2
@@ -43,6 +44,7 @@ PyJWT==2.15.1
 python-dotenv==1.2.4
 PyYAML==6.0.3
 requests==2.34.2
+scipy==1.18.1
 SQLAlchemy==2.1.4
 starlette==1.8.0
 typing-inspection==0.4.4

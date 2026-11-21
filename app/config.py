@@ -1,3 +1,6 @@
+from urllib.parse import urlsplit
+
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -32,7 +35,75 @@ class Settings(BaseSettings):
     # In .env, write it as a list: STAFF_EMAIL_DOMAINS=["mednova-hospital.org"]
     staff_email_domains: list[str] = ["mednova-hospital.org"]
 
+    # Web addresses whose pages may call the API from a browser: the care portal.
+    # Empty means no browser page can, which is right for a phone-only setup.
+    # Each is a scheme and host, with a port if needed, and no path or trailing
+    # slash: the browser sends exactly that and it must match exactly.
+    # In .env, write it as a list: CORS_ORIGINS=["http://localhost:5173"]
+    cors_origins: list[str] = []
+
+    # The watch counts as off the wrist after this many minutes of near-total
+    # stillness (every second under 0.01 g of movement). Long, so sleep still
+    # counts as worn. scripts/compute_wrist_hours.py applies a change to stored hours.
+    wrist_nonwear_minutes: int = 60
+
+    # ---- scoring with the released model (app/scoring/) ----
+    # The MLModel repo's checkout: the Backend scores with its pipelines' own code (model_pipeline
+    # and data_pipeline), so a model scores exactly as it was trained. /opt/mlmodel in the Docker
+    # image; on a laptop, the checkout next to this one.
+    mlmodel_dir: str = "../MLModel"
+    # The model registry (a folder, or gs://bucket: the model pipeline's MODEL_REGISTRY) and the
+    # model family. The Backend scores with the version its active.json names.
+    model_registry: str = "gs://team17-mlops-neu-models"
+    model_family: str = "parkinsons-risk"
+    # harnet10's weights (a folder or gs:// path): never in git or the image, under its licence.
+    harnet_dir: str = "gs://team17-mlops-neu-training-data/harnet10"
+    # Where this machine keeps the bundle, harnet10 and harnet10's feature cache.
+    scoring_cache_dir: str = ".scoring-cache"
+    # Days of history before each scored hour: the patient baseline compares the patient with
+    # their own last 7 days.
+    scoring_history_days: int = 7
+    # How far back to look for hours not scored yet, and how long after an hour ends to wait for
+    # its last chunks before scoring it.
+    scoring_lookback_hours: int = 48
+    scoring_grace_minutes: int = 15
+    # Where the nightly drift check writes a report when a retrain is due (a folder or gs:// path).
+    # MLModel's drift workflow turns each into a GitHub issue (24 h to reject, then it retrains).
+    drift_reports: str = "gs://team17-mlops-neu-training-data/drift"
+
+    # Laptop only, never on Cloud Run. Accept bearer tokens starting with "dev-"
+    # as anonymous patients without asking Firebase, so a phone can test against
+    # a local API before the team's Firebase project is set up.
+    dev_auth: bool = False
+
+    # Laptop only, never on Cloud Run. Serve the /dev page, which shows what the
+    # phone sent and can send things back. It has no sign-in.
+    dev_tools: bool = False
+
     model_config = SettingsConfigDict(env_file=".env")
+
+    @field_validator("cors_origins")
+    @classmethod
+    def check_cors_origins(cls, origins: list[str]) -> list[str]:
+        """Stop the API from starting with an address the browser would never
+        match, or with "*", which would let any website call it."""
+        for origin in origins:
+            if origin == "*":
+                raise ValueError('CORS_ORIGINS can\'t be "*". List the care portal\'s addresses.')
+            parts = urlsplit(origin)
+            if (
+                parts.scheme not in ("http", "https")
+                or not parts.hostname
+                or parts.path
+                or parts.query
+                or parts.fragment
+                or parts.username
+            ):
+                raise ValueError(
+                    f"CORS_ORIGINS entry {origin!r} must be a scheme and host only, "
+                    'like "https://portal.example.org" or "http://localhost:5173".'
+                )
+        return origins
 
 
 settings = Settings()

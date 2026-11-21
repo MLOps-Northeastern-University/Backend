@@ -1,14 +1,14 @@
 {
   "id": "heart_failure",
-  "version": 1,
+  "version": 2,
   "name": "Heart failure",
   "metrics": ["resting_heart_rate", "steps", "sleep_minutes", "oxygen_saturation", "weight_kg"],
   "questionnaire": {
     "ask": "daily 20:00",
     "questions": [
-      { "id": "breathless", "type": "scale_0_3", "text": "How breathless have you felt today?" },
-      { "id": "ankle_swelling", "type": "yes_no", "text": "Are your ankles or legs more swollen than usual?" },
-      { "id": "meds_taken", "type": "yes_no", "text": "Did you take all your heart medicines today?" }
+      { "id": "breathless", "type": "number", "min": 0, "max": 3, "text": "How breathless have you felt today? 0 is not at all, 3 is very." },
+      { "id": "ankle_swelling", "type": "choice", "options": ["No", "Yes"], "text": "Are your ankles or legs more swollen than usual?" },
+      { "id": "meds_taken", "type": "choice", "options": ["No", "Yes"], "text": "Did you take all your heart medicines today?" }
     ]
   },
   "safety_rules": [

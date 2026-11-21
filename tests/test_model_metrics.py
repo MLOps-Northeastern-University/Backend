@@ -1,0 +1,293 @@
+"""Nightly model metrics (app/model_metrics.py)."""
+from datetime import UTC, date, datetime, timedelta
+from uuid import uuid4
+
+import numpy as np
+import pytest
+from sqlalchemy import func, select
+
+from app.enrollment import create_patient_with_code
+from app.model_metrics import DRIFT_NIGHTS, MIN_DRIFT_VALUES, MIN_PATIENTS, compute_night, psi, training_stats
+from app.models import ModelMetric, ModelStatus, ModelVersion, Prediction, QuestionnaireResponse, WatchChunk, WristHour
+from app.phone_models import WRIST_FEATURES, parkinsons_demo
+
+NIGHT = date(2026, 11, 14)
+HOUR = datetime(2026, 11, 14, 14, tzinfo=UTC)
+MODEL = "parkinsons-risk-demo-v1"
+INPUTS = [0.07, 0.06, 0.17, 0.12, 0.011, 0.014, 0.157]
+
+# The Parkinson's pack's kinesia options
+OFF = "Discomforting akinesia (stiff and slow)"
+GOOD = "Good"
+ASLEEP = "Asleep"
+
+
+def register(db, stats=None):
+    entry = parkinsons_demo(1, (0.99, 0.11))
+    db.add(ModelVersion(**entry, tflite_path=f"{MODEL}.tflite", sha256="0" * 64, size_bytes=1, status="active",
+                        rollout_percent=100, training_stats=stats))
+    db.commit()
+
+
+def patient(db, sex="male", age=67):
+    made, _ = create_patient_with_code(db, full_name="Test Patient", phone="+1 555 0100", age=age, sex=sex,
+                                       conditions=["parkinsons"])
+    return made
+
+
+def predict(db, who, risk, hour=HOUR, minutes_after=70, inputs=INPUTS, model_id=MODEL):
+    db.add(Prediction(
+        patient_id=who.id, client_id=str(uuid4()), model_id=model_id, pack_id="parkinsons",
+        made_at=hour + timedelta(minutes=minutes_after), hour_start=hour, source="phone", output=[risk],
+        payload={"inputs": inputs, "output": [risk], "latency_ms": 3},
+    ))
+    db.commit()
+
+
+def check_in(db, who, kinesia=None, hour=HOUR, minutes_after=80, **other_answers):
+    db.add(QuestionnaireResponse(
+        patient_id=who.id, client_id=str(uuid4()), condition="parkinsons", pack_version=2,
+        answers=({"kinesia": kinesia} if kinesia else {}) | other_answers,
+        answered_at=hour + timedelta(minutes=minutes_after),
+        period_start=hour, period_end=hour + timedelta(hours=1),
+    ))
+    db.commit()
+
+
+def metrics(db, night=NIGHT) -> dict:
+    compute_night(db, night)
+    db.expire_all()
+    return {(m.model_id, m.name, m.slice): m for m in db.scalars(select(ModelMetric).where(ModelMetric.night == night))}
+
+
+def test_scored_hours_measured_against_check_ins(db):
+    register(db)
+    who = patient(db)
+    # (off_risk, what the patient said): one of each in the confusion matrix
+    for hours, (risk, said) in enumerate([(0.9, OFF), (0.6, GOOD), (0.3, OFF), (0.1, GOOD)]):
+        predict(db, who, risk, HOUR + timedelta(hours=hours))
+        check_in(db, who, said, HOUR + timedelta(hours=hours))
+
+    found = metrics(db)
+
+    def value(name):
+        return found[(MODEL, name, "all")].value
+
+    assert found[(MODEL, "checkin_pairs", "all")].count == 4
+    assert (value("off_recall"), value("off_precision"), value("accuracy")) == (0.5, 0.5, 0.5)
+    assert value("brier") == pytest.approx((0.1 ** 2 + 0.6 ** 2 + 0.7 ** 2 + 0.1 ** 2) / 4)
+    assert found[(MODEL, "accuracy", "all")].details == {"cutoff": 0.5, "tp": 1, "fp": 1, "fn": 1, "tn": 1,
+                                                         "patients": 1}
+
+
+def test_off_cut_off_is_half_and_nudges_keep_their_own(db):
+    register(db)
+    who = patient(db)
+    predict(db, who, 0.6)
+    check_in(db, who, OFF)
+
+    found = metrics(db)
+
+    # 0.6 counts as off for measuring, but is under the 0.8 nudge
+    assert found[(MODEL, "off_recall", "all")].value == 1.0
+    assert found[(MODEL, "nudge_rate", "all")].value == 0.0
+    assert found[(MODEL, "nudge_rate", "all")].details == {"nudge_above": 0.8}
+
+
+def test_asleep_and_unmatched_hours_are_left_out(db):
+    register(db)
+    who = patient(db)
+    predict(db, who, 0.9)
+    check_in(db, who, OFF)
+    predict(db, who, 0.9, HOUR + timedelta(hours=1))
+    check_in(db, who, ASLEEP, HOUR + timedelta(hours=1))
+    predict(db, who, 0.9, HOUR + timedelta(hours=2))  # no check-in
+    check_in(db, who, OFF, HOUR + timedelta(hours=3))  # no prediction
+
+    found = metrics(db)
+
+    assert found[(MODEL, "predictions", "all")].value == 3
+    assert found[(MODEL, "checkin_pairs", "all")].value == 1
+
+
+def test_newest_prediction_and_check_in_for_an_hour_count(db):
+    register(db)
+    who = patient(db)
+    predict(db, who, 0.9, minutes_after=65)
+    predict(db, who, 0.2, minutes_after=75)  # the phone scored the hour again
+    check_in(db, who, OFF, minutes_after=70)
+    check_in(db, who, GOOD, minutes_after=90)  # and the patient changed their answer
+
+    found = metrics(db)
+
+    assert found[(MODEL, "predictions", "all")].value == 1
+    assert found[(MODEL, "accuracy", "all")].details["tn"] == 1
+
+
+def test_a_later_check_in_without_kinesia_keeps_the_label(db):
+    register(db)
+    who = patient(db)
+    predict(db, who, 0.9)
+    check_in(db, who, OFF, minutes_after=70)
+    check_in(db, who, tremor="Slight", minutes_after=90)
+    # A later Asleep does take the label away
+    predict(db, who, 0.9, HOUR + timedelta(hours=1))
+    check_in(db, who, OFF, HOUR + timedelta(hours=1), minutes_after=70)
+    check_in(db, who, ASLEEP, HOUR + timedelta(hours=1), minutes_after=90)
+
+    found = metrics(db)
+
+    assert found[(MODEL, "checkin_pairs", "all")].value == 1
+    assert found[(MODEL, "off_recall", "all")].value == 1.0
+
+
+def test_groups_of_five_patients_are_written(db):
+    register(db)
+    people = [patient(db, "male", 67) for _ in range(MIN_PATIENTS)] + [patient(db, "female", 70)
+                                                                       for _ in range(MIN_PATIENTS)]
+    for who in people:
+        predict(db, who, 0.9)
+        check_in(db, who, OFF)
+
+    slices = {key[2] for key in metrics(db) if key[1] == "checkin_pairs"}
+
+    assert slices == {"all", "sex=male", "sex=female", "age_group=65+"}
+
+
+def test_a_small_group_holds_back_its_whole_dimension(db):
+    register(db)
+    # 5 men and 1 woman: "all" minus "sex=male" would be the woman's numbers
+    people = [patient(db, "male", 67) for _ in range(MIN_PATIENTS)] + [patient(db, "female", 67)]
+    for who in people:
+        predict(db, who, 0.9)
+        check_in(db, who, OFF)
+
+    slices = {key[2] for key in metrics(db) if key[1] == "checkin_pairs"}
+
+    assert slices == {"all", "age_group=65+"}
+
+
+def test_one_patient_still_gets_the_all_numbers(db):
+    register(db)
+    who = patient(db)
+    predict(db, who, 0.9)
+    check_in(db, who, OFF)
+
+    assert {key[2] for key in metrics(db) if key[1] == "checkin_pairs"} == {"all"}
+
+
+def test_working_out_a_night_again_replaces_it(db):
+    register(db)
+    who = patient(db)
+    predict(db, who, 0.9)
+    check_in(db, who, OFF)
+
+    first = len(metrics(db))
+    again = len(metrics(db))
+
+    assert first == again == db.scalar(select(func.count()).select_from(ModelMetric))
+
+
+def test_inputs_drifting_from_the_training_data(db):
+    rng = np.random.default_rng(0)
+    trained = rng.normal(0.07, 0.02, 2000)
+    stats = training_stats({"move_mean": trained.tolist()}, "test")
+
+    assert psi(stats["features"]["move_mean"], rng.normal(0.07, 0.02, 500)) < 0.1
+    assert psi(stats["features"]["move_mean"], rng.normal(0.12, 0.02, 500)) > 0.25
+
+    # Two patients' last 100 hours, over the night and the ones before it, with the training spread
+    register(db, training_stats({name: trained.tolist() for name in WRIST_FEATURES}, "test"))
+    people = [patient(db), patient(db)]
+    for hours in range(MIN_DRIFT_VALUES // 2):
+        for who in people:
+            predict(db, who, 0.5, HOUR - timedelta(hours=hours), inputs=rng.normal(0.07, 0.02, 7).tolist())
+    predict(db, people[0], 0.5, HOUR - timedelta(days=DRIFT_NIGHTS))  # too long ago
+
+    found = metrics(db)
+
+    drift = {key[1]: m for key, m in found.items() if key[1].startswith("psi_")}
+    assert set(drift) == {f"psi_{name}" for name in WRIST_FEATURES}
+    assert {m.count for m in drift.values()} == {MIN_DRIFT_VALUES}
+    # Inputs spread as in training aren't a drift
+    assert all(m.value < 0.1 for m in drift.values())
+
+
+def test_too_few_inputs_give_no_drift_number(db):
+    register(db, training_stats({name: np.linspace(0, 0.2, 100).tolist() for name in WRIST_FEATURES}, "test"))
+    who = patient(db)
+    for hours in range(3):
+        predict(db, who, 0.5, HOUR + timedelta(hours=hours))
+
+    found = metrics(db)
+
+    drift = found[(MODEL, "psi_move_mean", "all")]
+    assert (drift.value, drift.count) == (None, 3)
+    assert drift.details["needed"] == MIN_DRIFT_VALUES
+    assert drift.details["mean"] == pytest.approx(0.07)
+
+
+def test_no_drift_numbers_without_training_statistics(db):
+    register(db)
+    predict(db, patient(db), 0.5)
+
+    assert not [key for key in metrics(db) if key[1].startswith("psi_")]
+
+
+def test_what_the_phones_did_with_the_model(db):
+    who = patient(db)
+    for status in ("failed", "failed", "active"):
+        db.add(ModelStatus(patient_id=who.id, model_id=MODEL, status=status, at=HOUR))
+    db.commit()
+
+    found = metrics(db)
+
+    assert (found[(MODEL, "status_failed", "all")].value, found[(MODEL, "status_active", "all")].value) == (2, 1)
+
+
+def test_data_health_numbers(db):
+    who = patient(db)
+    hours = [("ok", True, 3600), ("ok", False, 3600), ("insufficient_data", True, 30)]
+    for n, (status, worn, seconds) in enumerate(hours):
+        db.add(WristHour(
+            patient_id=who.id, hour_start=HOUR + timedelta(hours=n), wrist="most_affected", chunk_count=6,
+            valid_seconds=seconds, worn_seconds=seconds if worn else 0, worn=worn, n_gaps=0, n_clipped=0,
+            status=status, feature_spec_version=3,
+        ))
+    for delay in (2, 4, 30):
+        start = HOUR + timedelta(minutes=delay)
+        db.add(WatchChunk(
+            patient_id=who.id, client_id=str(uuid4()), start=start, end=start + timedelta(minutes=10),
+            start_ms=0, rate_hz=100, units="g", counts_per_g=4096, samples=1, wrist="most_affected",
+            worn_minutes=10, format="CLA1+gzip", sha256="0" * 64, data=b"",
+            received_at=start + timedelta(minutes=10 + delay),
+        ))
+    db.commit()
+
+    found = metrics(db)
+
+    assert found[(None, "wrist_hours", "all")].value == 3
+    assert found[(None, "worn_hour_share", "all")].value == pytest.approx(2 / 3)
+    assert found[(None, "usable_hour_share", "all")].value == pytest.approx(1 / 3)
+    assert found[(None, "chunk_delay_minutes_p95", "all")].details["p50"] == 4
+
+
+def test_check_in_and_prediction_sent_by_the_app_are_matched(client, db, sign_in, patient_user):
+    register(db)
+    _, code = create_patient_with_code(db, full_name="Test Patient", phone="+1 555 0100", age=67, sex="male",
+                                       conditions=["parkinsons"])
+    sign_in(patient_user)
+    client.post("/v1/enroll", json={"code": code})
+    hour = "2026-11-14T14:00:00Z"
+    client.post("/v1/me/predictions", json={"predictions": [{
+        "client_id": "p1", "model_id": MODEL, "pack_id": "parkinsons", "made_at": "2026-11-14T15:10:00Z",
+        "hour_start": hour, "inputs": INPUTS, "output": [0.9], "latency_ms": 3,
+    }]})
+    client.post("/v1/me/responses", json={
+        "client_id": "c1", "condition": "parkinsons", "answered_at": "2026-11-14T15:20:00Z",
+        "period_start": hour, "answers": {"kinesia": OFF},
+    })
+
+    found = metrics(db)
+
+    assert found[(MODEL, "off_recall", "all")].value == 1.0

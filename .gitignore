@@ -11,6 +11,8 @@ __pycache__/
 firebase-service-account.json
 
 # Data and models: never commit these (see "Data rules" in the README).
+# The models folder holds the phone models and their training statistics.
+/models/
 # Pointer files from a data versioning tool (*.dvc) are still allowed.
 /data/**
 !/data/**/
@@ -46,3 +48,7 @@ Thumbs.db
 .idea/
 
 .pytest_cache/
+scripts/.simulate_stream.json
+
+# Scoring's local copies: the model bundle, harnet10's weights (never in git: its licence), the feature cache
+.scoring-cache/
