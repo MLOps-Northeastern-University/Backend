@@ -1,7 +1,10 @@
 """Mark a Firebase account as care-portal staff.
 
 Usage:
-    python -m scripts.set_staff_role nurse.test@example.com nurse
+    python -m scripts.set_staff_role nurse.test@example.com nurse     # nurse, doctor or admin
+
+Use it for the first admin; after that, admins invite and change staff in the care portal
+(/v1/admin/staff), whose role then wins over the one set here.
 
 After running this, sign in again (get a new token) so the token carries the role.
 """

@@ -1,0 +1,87 @@
+name: Deploy
+
+# Every merge to main: build the image, run the database migrations, then deploy the API and its
+# jobs to Cloud Run. Setup, the repository variables it needs, and the job schedules: docs/DEPLOY.md.
+# Until the variables are set, the workflow is skipped, so it never fails on a repo without GCP.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write   # signs in to Google Cloud with Workload Identity Federation: no key in GitHub
+
+concurrency:
+  group: deploy-main
+  cancel-in-progress: false
+
+env:
+  PROJECT: ${{ vars.GCP_PROJECT_ID }}
+  REGION: ${{ vars.GCP_REGION }}
+  IMAGE: ${{ vars.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ vars.ARTIFACT_REPO }}/mednova-api:${{ github.sha }}
+  SQL: ${{ vars.CLOUD_SQL_INSTANCE }}
+  RUNTIME_SA: ${{ vars.GCP_RUNTIME_SERVICE_ACCOUNT }}
+  # Settings every container gets. Secrets come from Secret Manager, never from here.
+  ENV_VARS: PUSH_ENABLED=true,STAFF_DIRECTORY=firebase,DEV_AUTH=false,DEV_TOOLS=false,MODEL_REGISTRY=gs://team17-mlops-neu-models,DRIFT_REPORTS=gs://team17-mlops-neu-training-data/drift
+  SECRETS: DATABASE_URL=database-url:latest,SECRET_KEY=secret-key:latest,FIREBASE_WEB_API_KEY=firebase-web-api-key:latest
+
+jobs:
+  deploy:
+    name: Build and deploy to Cloud Run
+    if: ${{ vars.GCP_PROJECT_ID != '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Sign in to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOY_SERVICE_ACCOUNT }}
+
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - name: Build and push the image
+        run: |
+          gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet
+          docker build -t "$IMAGE" .
+          docker push "$IMAGE"
+
+      - name: Migrate the database
+        run: |
+          gcloud run jobs deploy mednova-migrate --image "$IMAGE" --region "$REGION" \
+            --service-account "$RUNTIME_SA" --set-cloudsql-instances "$SQL" \
+            --set-env-vars "$ENV_VARS" --set-secrets "$SECRETS" \
+            --command alembic --args upgrade,head --max-retries 0
+          gcloud run jobs execute mednova-migrate --region "$REGION" --wait
+
+      - name: Deploy the API
+        run: |
+          gcloud run deploy mednova-api --image "$IMAGE" --region "$REGION" \
+            --service-account "$RUNTIME_SA" --set-cloudsql-instances "$SQL" \
+            --set-env-vars "$ENV_VARS" --set-secrets "$SECRETS" \
+            --allow-unauthenticated --port 8080
+          # CORS_ORIGINS is a JSON list, whose commas would split --set-env-vars: "^@^" makes @ the separator
+          gcloud run services update mednova-api --region "$REGION" \
+            --update-env-vars "^@^CORS_ORIGINS=${{ vars.CORS_ORIGINS }}"
+
+      - name: Deploy the jobs
+        run: |
+          deploy_job() {
+            gcloud run jobs deploy "$1" --image "$IMAGE" --region "$REGION" \
+              --service-account "$RUNTIME_SA" --set-cloudsql-instances "$SQL" \
+              --set-env-vars "$ENV_VARS" --set-secrets "$SECRETS" \
+              --memory "$2" --task-timeout "$3" --max-retries 1 \
+              --command python --args "-m,scripts.$4"
+          }
+          deploy_job mednova-score-hours 4Gi 30m score_hours
+          deploy_job mednova-check-drift 2Gi 30m check_drift
+          deploy_job mednova-model-metrics 2Gi 30m compute_model_metrics
+          deploy_job mednova-end-and-purge 1Gi 15m end_and_purge
+
+      - name: Check the API answers
+        run: |
+          url=$(gcloud run services describe mednova-api --region "$REGION" --format 'value(status.url)')
+          curl --fail --silent --show-error --retry 5 --retry-delay 3 "$url/healthz"

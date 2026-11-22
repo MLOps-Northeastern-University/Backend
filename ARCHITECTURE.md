@@ -27,6 +27,11 @@ _Owner: TBD · Decide by: TBD_
 **Decision:** _TBD_
 **Why:** —
 
+_Recorded 2026-11-21 from what is built · Owner: (fill in)_
+
+**Decision:** FastAPI (Python), with Pydantic for the API's shapes and SQLAlchemy 2 for the database.
+**Why:** Same language as MLModel, so the server scores with the pipelines' own code (decision 4). The OpenAPI spec it generates is the contract Careportal's types are generated from.
+
 ## 2. Database
 
 _Owner: TBD · Decide by: TBD_
@@ -41,6 +46,11 @@ _Owner: TBD · Decide by: TBD_
 **Decision:** _TBD_
 **Why:** —
 
+_Recorded 2026-11-21 from what is built · Owner: (fill in)_
+
+**Decision:** PostgreSQL 16 (Cloud SQL when deployed), one database for app data and the watch's chunks and hourly features. Schema changes through Alembic migrations (`migrations/`).
+**Why:** The data is relational (patients, enrollments, prescriptions, visits) and the time-series is small per patient: about 6 chunks and one wrist hour per patient-hour, indexed by patient and hour. Moving chunk bytes to Cloud Storage later changes only where they're kept.
+
 ## 3. How watch data comes in
 
 _Owner: TBD · Decide by: TBD_
@@ -53,6 +63,11 @@ _Owner: TBD · Decide by: TBD_
 
 **Decision:** _TBD_
 **Why:** —
+
+_Recorded 2026-11-21 from what is built · Owner: (fill in)_
+
+**Decision:** The app uploads straight to the API: one ten-minute chunk per call (`POST /v1/me/watch-chunks`), checked against its sha256, and each upload updates the hours it covers.
+**Why:** Uploads are small and spread out (one chunk per patient every ten minutes), so no queue is needed. The app keeps an outbox and retries, and every upload carries a `client_id`, so a repeated send is stored once.
 
 ## 4. Model serving
 
@@ -85,6 +100,11 @@ _Owner: TBD · Decide by: TBD_
 **Decision:** _TBD_
 **Why:** —
 
+_Recorded 2026-11-21 from what is built · Owner: (fill in)_
+
+**Decision:** Firebase Authentication for patients (Google or email) and staff (hospital email and password). Roles (nurse, doctor, admin) are Firebase custom claims, and the `staff` table, once an admin has changed an account, wins over the token.
+**Why:** Ready-made sign-in for Android and the web, a free tier, and the same project sends the pushes. The `staff` table makes a role change or turning an account off take effect at once instead of when the token runs out.
+
 ## 6. Deploy target on GCP (all repos)
 
 _Owner: TBD · Decide by: TBD_
@@ -98,6 +118,11 @@ Ask the TA whether Cloud Run counts for the Deployment grade before deciding.
 
 **Decision:** _TBD_
 **Why:** —
+
+_Recorded 2026-11-21 from what is built · Owner: (fill in)_
+
+**Decision:** Cloud Run: the API as a service, and the scoring, metrics, drift and data deletion jobs as Cloud Run jobs started by Cloud Scheduler (`.github/workflows/deploy.yml`, `docs/DEPLOY.md`). **Still to confirm with the TA** that Cloud Run counts for the Deployment grade.
+**Why:** Simple, scales to zero, and jobs run from the same image as the API. If the TA requires Kubernetes, the same image runs on GKE Autopilot; only the deploy workflow changes.
 
 ## 7. CI checks
 
