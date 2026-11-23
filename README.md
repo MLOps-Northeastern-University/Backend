@@ -128,7 +128,7 @@ If another PostgreSQL already uses port 5432 on your laptop, map the container t
 - **From the phone:** the newest 20 readings, check-ins, alerts, doses, predictions, watch chunks, wrist hours, requests, profile changes, model statuses, and whether the patient stopped sharing.
 - **The model, every patient:** the newest night of model metrics.
 
-The phone picks up changes at its next sync: when the app opens, on **Sync now** on Today, and every hour. There are no pushes yet, so tap Sync now to see a change at once.
+The phone picks up changes at its next sync: when the app opens, on **Sync now** on Today, and every hour. With `PUSH_ENABLED=true` (and the Firebase key), a change also reaches the phone at once as a push; without it, tap Sync now.
 
 **What it looks like** (a Pixel 8 on USB, 2026-10-25):
 
@@ -411,6 +411,7 @@ Newest first. One row per merged PR.
 
 | Date | Who | What changed | PR |
 |---|---|---|---|
+| 2026-11-23 | Sam Selvaraj | Appointments for Careportal's Appointments tab: the requests queue, booking with a day's free slots and no double booking, moving and cancelling, the list of doctors. Messages both ways (`POST /v1/me/messages`); doses taken or skipped, correctable, only taken ones counted; the clinic's name, phone and hours and the registering doctor in the care plan; PATCH also corrects the name, phone and monitoring days. `dev` merged in: Tejaswini's pushes, PATCH and care routes kept, with migration `eea5896e7642` for the new columns | (this PR) |
 | 2026-11-21 | (fill in) | Every endpoint Careportal proposed: patient list flags, urgency sort and POST search; one PATCH for corrections, monitoring days, side and DBS; care plan; end monitoring; dose response; visits and notes; the admin area (staff, audit log, phone model rollout and rollback, clinic settings); an assistant stub. Staff versions of the /dev forms (care team, appointments, labs, request answers). Pushes for every change the app listens for. Nightly end of monitoring windows and deletion of monitoring data. `staff` table and audit log on every staff action. Alembic migrations, a Cloud Run deploy workflow and docs/DEPLOY.md | — |
 | 2026-11-21 | Shaikh Basim | The deploy target recorded as decided (`ARCHITECTURE.md` §6): Cloud Run, with the API as a service and the scoring as jobs from the same image, set up as Terraform in MLModel's `infra/` | (this PR) |
 | 2026-11-18 | Sam Selvaraj | Scoring with the released model on the server (`app/scoring/`): any model family, its inputs built with the MLModel pipelines' own code, each ended hour scored once per version and used by the portal's OFF hours; the nightly prediction-drift check and its retrain report; the patient's affected side and DBS (`PATCH /v1/staff/patients/{id}`); one CORS setting, empty by default | (this PR) |
