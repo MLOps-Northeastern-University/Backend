@@ -4,11 +4,11 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
-from app.routers import patient_app, staff_appointments, staff_live, staff_portal
+from app.routers import admin, assistant, patient_app, staff_appointments, staff_care, staff_live, staff_portal, visits
 
 log = logging.getLogger("uvicorn.error")
 
-app = FastAPI(title="MedNova API", version="0.3.0")
+app = FastAPI(title="MedNova API", version="0.4.0")
 
 # Lets the care portal, a web page on another address, call the API from the
 # browser. Only the listed addresses are allowed. Sign-in is a bearer token in
@@ -27,6 +27,10 @@ app.include_router(patient_app.router)
 app.include_router(staff_portal.router)
 app.include_router(staff_live.router)
 app.include_router(staff_appointments.router)
+app.include_router(staff_care.router)
+app.include_router(visits.router)
+app.include_router(assistant.router)
+app.include_router(admin.router)
 
 if settings.dev_auth:
     log.warning("DEV_AUTH is on: tokens starting with 'dev-' sign in without Firebase. Laptop only.")

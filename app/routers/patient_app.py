@@ -56,7 +56,7 @@ from app.schemas import (
     MessageList,
     MessageOut,
     PatientMessageCreate,
-    ModelList,
+    PhoneModelList,
     ModelStatusUpload,
     PredictionUpload,
     ProfileOut,
@@ -868,12 +868,12 @@ def get_wrist_hours(
 # ---------- The model the phone runs ----------
 
 
-@router.get("/me/models", response_model=ModelList, responses=PATIENT_ERRORS)
+@router.get("/me/models", response_model=PhoneModelList, responses=PATIENT_ERRORS)
 def get_models(enrollment: Enrollment = Depends(current_enrollment), db: Session = Depends(get_db)):
     """The model this patient's phone should run, with its file's sha256 and
     test cases the phone checks before using it. Empty when there is none."""
     entry = model_entry(assigned_model(db, enrollment))
-    return ModelList(models=[entry] if entry else [])
+    return PhoneModelList(models=[entry] if entry else [])
 
 
 @router.get(

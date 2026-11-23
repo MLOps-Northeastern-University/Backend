@@ -33,13 +33,14 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app import push
+from app.audit import record
 from app.auth import current_staff
 from app.db import get_db
 from app.model_metrics import OFF_CUTOFF, newest_per_hour, off_risk
+from app.push import notify
 from app.models import (
-    DoseEvent,
-    Message,
+    DoseEvent as DoseRow,
+    Message as MessageRow,
     Patient,
     PatientRequest,
     Prediction,
@@ -65,6 +66,11 @@ STAFF_ERRORS = {
 PATIENT_TIMEZONE = "America/New_York"
 SUMMARY_DAYS = 14
 BASELINE_DAYS = 7
+# Dose response: from an hour before a dose to five hours after, in the model's own steps (an hour)
+DOSE_RESPONSE_MINUTES = list(range(-60, 301, 60))
+# The patient's main Parkinson's medicine is the one whose name has one of these, else the one
+# taken most often
+MAIN_MEDICINE_NAMES = ("levodopa", "carbidopa", "sinemet", "rytary", "madopar", "stalevo")
 # Waking hours, from and before, for OFF hours and wear time
 WAKING = (6, 23)
 # A dose logged this close to its scheduled time counts as that dose
@@ -80,7 +86,7 @@ REQUEST_LABELS = {
 # ---------- Shapes (Careportal openapi/proposed.json) ----------
 
 
-class ThreadMessage(BaseModel):
+class Message(BaseModel):
     id: str
     sender: Literal["patient", "staff"]
     sender_name: str
@@ -93,7 +99,7 @@ class ThreadMessage(BaseModel):
 class MessageThread(BaseModel):
     patient_id: UUID
     can_message: bool
-    messages: list[ThreadMessage]
+    messages: list[Message]
 
 
 class NewMessage(BaseModel):
@@ -111,7 +117,7 @@ class ConversationSummary(BaseModel):
     patient_id: UUID
     patient_name: str
     unread_count: int
-    last_message: ThreadMessage
+    last_message: Message
 
 
 class Inbox(BaseModel):
@@ -119,7 +125,7 @@ class Inbox(BaseModel):
 
 
 class MessagesRead(BaseModel):
-    unread_count: Literal[0] = 0
+    unread_count: Literal[0]
 
 
 class MonitoringSummary(BaseModel):
@@ -144,13 +150,13 @@ class SymptomInterval(BaseModel):
     dyskinesia: float
 
 
-class DayDose(BaseModel):
+class DoseEvent(BaseModel):
     medicine_name: str
     scheduled_for: str | None
     taken_at: datetime | None
 
 
-class DayCheckIn(BaseModel):
+class CheckIn(BaseModel):
     requested_at: datetime
     answered_at: datetime | None
 
@@ -161,8 +167,8 @@ class MonitoringDay(BaseModel):
     interval_minutes: int
     off_threshold: float
     symptoms: list[SymptomInterval]
-    doses: list[DayDose]
-    check_ins: list[DayCheckIn]
+    doses: list[DoseEvent]
+    check_ins: list[CheckIn]
     complete: bool
 
 
@@ -177,6 +183,22 @@ class MonitoringTrend(BaseModel):
     timezone: str
     off_hours_baseline: float | None
     days: list[TrendDay]
+
+
+class DoseResponsePoint(BaseModel):
+    minutes: int
+    tremor: float
+    tremor_low: float
+    tremor_high: float
+
+
+class DoseResponse(BaseModel):
+    medicine_name: str | None
+    period_days: int
+    doses_counted: int
+    off_threshold: float
+    points: list[DoseResponsePoint]
+    baseline_points: list[DoseResponsePoint] | None
 
 
 # ---------- Helpers ----------
@@ -206,15 +228,15 @@ def first_answer_after(db: Session, patient_id: UUID, moment: datetime) -> datet
     )
 
 
-def staff_message_view(db: Session, message: Message) -> ThreadMessage:
+def staff_message_view(db: Session, message: MessageRow) -> Message:
     sent_at = as_utc(message.created_at)
     if message.sender == "patient":
-        return ThreadMessage(
+        return Message(
             id=f"msg_{message.id}", sender="patient", sender_name=patient_name(db.get(Patient, message.patient_id)),
             kind="text", body=message.body, sent_at=sent_at, answered_at=None,
         )
     if message.type == "checkin_request":
-        return ThreadMessage(
+        return Message(
             id=f"msg_{message.id}", sender="staff", sender_name="Care team", kind="check_in_request",
             body=None, sent_at=sent_at,
             answered_at=as_utc(first_answer_after(db, message.patient_id, sent_at)),
@@ -224,22 +246,23 @@ def staff_message_view(db: Session, message: Message) -> ThreadMessage:
     else:
         # Sent another way (the /dev page, a nudge): show its title too
         name, body = "Care team", f"{message.title}\n{message.body}"
-    return ThreadMessage(
+    return Message(
         id=f"msg_{message.id}", sender="staff", sender_name=name, kind="text",
         body=body, sent_at=sent_at, answered_at=None,
     )
 
 
-def request_view(patient: Patient, request: PatientRequest) -> ThreadMessage:
+def request_view(patient: Patient, request: PatientRequest) -> Message:
     label = REQUEST_LABELS.get(request.type, request.type)
-    return ThreadMessage(
+    return Message(
         id=f"req_{request.id}", sender="patient", sender_name=patient_name(patient), kind="text",
         body=f"{label}: {request.reason}", sent_at=as_utc(request.created_at), answered_at=None,
     )
 
 
-def thread_of(db: Session, patient: Patient) -> list[ThreadMessage]:
-    staff = db.scalars(select(Message).where(Message.patient_id == patient.id)).all()
+def thread_of(db: Session, patient: Patient) -> list[Message]:
+    staff = db.scalars(select(MessageRow).where(MessageRow.patient_id == patient.id)).all()
+    # Call backs only: appointment requests have their own queue (staff_appointments)
     asked = db.scalars(
         select(PatientRequest).where(PatientRequest.patient_id == patient.id, PatientRequest.type == "call_back")
     ).all()
@@ -253,10 +276,12 @@ def unread_count(db: Session, patient_id: UUID) -> int:
     requests = select(func.count(PatientRequest.id)).where(
         PatientRequest.patient_id == patient_id, PatientRequest.type == "call_back"
     )
-    messages = select(func.count(Message.id)).where(Message.patient_id == patient_id, Message.sender == "patient")
+    messages = select(func.count(MessageRow.id)).where(
+        MessageRow.patient_id == patient_id, MessageRow.sender == "patient"
+    )
     if read_at is not None:
         requests = requests.where(PatientRequest.created_at > read_at)
-        messages = messages.where(Message.created_at > read_at)
+        messages = messages.where(MessageRow.created_at > read_at)
     return (db.scalar(requests) or 0) + (db.scalar(messages) or 0)
 
 
@@ -321,7 +346,7 @@ def wear_by_day(db: Session, patient_id: UUID, start: datetime, end: datetime, t
     return {day: min(1.0, count / waking_hours) for day, count in worn.items()}
 
 
-def dose_slots(db: Session, patient_id: UUID, day: date, tz: ZoneInfo, now: datetime) -> list[DayDose]:
+def dose_slots(db: Session, patient_id: UUID, day: date, tz: ZoneInfo, now: datetime) -> list[DoseEvent]:
     """Each scheduled dose of the day (taken or not), then doses outside the schedule."""
     start, end = local_day_bounds(day, tz)
     medicines = db.scalars(
@@ -332,13 +357,13 @@ def dose_slots(db: Session, patient_id: UUID, day: date, tz: ZoneInfo, now: date
         )
     ).all()
     taken = db.scalars(
-        select(DoseEvent).where(
-            DoseEvent.patient_id == patient_id, DoseEvent.status == "taken",
-            DoseEvent.taken_at >= start, DoseEvent.taken_at < end,
-        ).order_by(DoseEvent.taken_at)
+        select(DoseRow).where(
+            DoseRow.patient_id == patient_id, DoseRow.status == "taken",
+            DoseRow.taken_at >= start, DoseRow.taken_at < end,
+        ).order_by(DoseRow.taken_at)
     ).all()
     unused = list(taken)
-    slots: list[tuple[datetime, DayDose]] = []
+    slots: list[tuple[datetime, DoseEvent]] = []
     for medicine in medicines:
         for hhmm in medicine.times or []:
             try:
@@ -357,7 +382,7 @@ def dose_slots(db: Session, patient_id: UUID, day: date, tz: ZoneInfo, now: date
             if match is not None:
                 unused.remove(match)
             # A dose not due yet is still listed, as not logged
-            slots.append((due, DayDose(
+            slots.append((due, DoseEvent(
                 medicine_name=medicine.name,
                 scheduled_for=f"{hour:02d}:{minute:02d}",
                 taken_at=as_utc(match.taken_at) if match else None,
@@ -365,7 +390,7 @@ def dose_slots(db: Session, patient_id: UUID, day: date, tz: ZoneInfo, now: date
     names = {m.id: m.name for m in medicines}
     for dose in unused:
         name = names.get(dose.medicine_id) or db.get(Prescription, dose.medicine_id).name
-        slots.append((as_utc(dose.taken_at), DayDose(medicine_name=name, scheduled_for=None, taken_at=as_utc(dose.taken_at))))
+        slots.append((as_utc(dose.taken_at), DoseEvent(medicine_name=name, scheduled_for=None, taken_at=as_utc(dose.taken_at))))
     return [dose for _, dose in sorted(slots, key=lambda s: s[0])]
 
 
@@ -374,7 +399,7 @@ def last_synced_at(db: Session, patient_id: UUID) -> datetime | None:
         db.scalar(select(func.max(column)).where(table.patient_id == patient_id))
         for table, column in (
             (QuestionnaireResponse, QuestionnaireResponse.received_at),
-            (DoseEvent, DoseEvent.received_at),
+            (DoseRow, DoseRow.received_at),
             (Reading, Reading.received_at),
             (Prediction, Prediction.received_at),
             (WatchChunk, WatchChunk.received_at),
@@ -395,7 +420,7 @@ def mean(values: list[float]) -> float | None:
 @router.get("/inbox", response_model=Inbox, responses=STAFF_ERRORS)
 def get_inbox(staff: dict = Depends(current_staff), db: Session = Depends(get_db)):
     """Every patient with messages, unread first, then the most recent."""
-    patient_ids = set(db.scalars(select(Message.patient_id).distinct())) | set(
+    patient_ids = set(db.scalars(select(MessageRow.patient_id).distinct())) | set(
         db.scalars(select(PatientRequest.patient_id).distinct())
     )
     conversations = []
@@ -424,7 +449,7 @@ def get_thread(patient_id: UUID, staff: dict = Depends(current_staff), db: Sessi
 @router.post(
     "/patients/{patient_id}/messages",
     status_code=status.HTTP_201_CREATED,
-    response_model=ThreadMessage,
+    response_model=Message,
     responses={**STAFF_ERRORS, 409: {"description": "Not enrolled, or monitoring has ended"}},
 )
 def send_message(
@@ -434,10 +459,11 @@ def send_message(
     patient = get_patient(db, patient_id)
     if not can_message(patient):
         raise HTTPException(status.HTTP_409_CONFLICT, "This patient's app can't receive messages.")
-    message = Message(patient_id=patient.id, type="review", title=f"{STAFF_TITLE}{staff_name(staff)}"[:200], body=body.body)
+    message = MessageRow(patient_id=patient.id, type="review", title=f"{STAFF_TITLE}{staff_name(staff)}"[:200], body=body.body)
     db.add(message)
+    record(db, staff, "message.sent", patient_id=patient.id)
     db.commit()
-    push.notify(patient.enrollment, push.NEW_MESSAGE)
+    notify(db, patient.id, "new_message")
     return staff_message_view(db, message)
 
 
@@ -449,13 +475,13 @@ def mark_read(patient_id: UUID, staff: dict = Depends(current_staff), db: Sessio
     row.read_at, row.read_by = utc_now(), staff.get("uid")
     db.add(row)
     db.commit()
-    return MessagesRead()
+    return MessagesRead(unread_count=0)
 
 
 @router.post(
     "/patients/{patient_id}/check-in-requests",
     status_code=status.HTTP_201_CREATED,
-    response_model=ThreadMessage,
+    response_model=Message,
     responses={**STAFF_ERRORS, 409: {"description": "Not enrolled, monitoring has ended, or a check-in is waiting"}},
 )
 def request_check_in(patient_id: UUID, staff: dict = Depends(current_staff), db: Session = Depends(get_db)):
@@ -464,27 +490,27 @@ def request_check_in(patient_id: UUID, staff: dict = Depends(current_staff), db:
     if not can_message(patient):
         raise HTTPException(status.HTTP_409_CONFLICT, "This patient's app can't receive messages.")
     waiting = db.scalars(
-        select(Message).where(Message.patient_id == patient.id, Message.type == "checkin_request")
+        select(MessageRow).where(MessageRow.patient_id == patient.id, MessageRow.type == "checkin_request")
     ).all()
     if any(first_answer_after(db, patient.id, as_utc(m.created_at)) is None for m in waiting):
         raise HTTPException(status.HTTP_409_CONFLICT, "A check-in is already waiting for an answer.")
-    message = Message(
+    message = MessageRow(
         patient_id=patient.id, type="checkin_request", title="Your care team asks for a check-in",
         body="Please answer a few questions about the last hour.", action={"open": "checkin"},
     )
     db.add(message)
+    record(db, staff, "check_in.requested", patient_id=patient.id)
     db.commit()
-    push.notify(patient.enrollment, push.CHECKIN_REQUESTED)
+    notify(db, patient.id, "checkin_requested")
     return staff_message_view(db, message)
 
 
 # ---------- Monitoring ----------
 
 
-@router.get("/patients/{patient_id}/monitoring/summary", response_model=MonitoringSummary, responses=STAFF_ERRORS)
-def monitoring_summary(patient_id: UUID, staff: dict = Depends(current_staff), db: Session = Depends(get_db)):
-    """Averages over the last 14 days, and when the phone last sent anything."""
-    patient = get_patient(db, patient_id)
+def compute_summary(db: Session, patient: Patient) -> MonitoringSummary:
+    """The 14-day summary. The patient list's flags (app/flags.py) come from the same numbers, so a
+    patient flagged "OFF time up 1.3 h a day" shows +1.3 h on their page."""
     tz = ZoneInfo(PATIENT_TIMEZONE)
     now = utc_now()
     today = now.astimezone(tz).date()
@@ -533,6 +559,12 @@ def monitoring_summary(patient_id: UUID, staff: dict = Depends(current_staff), d
     )
 
 
+@router.get("/patients/{patient_id}/monitoring/summary", response_model=MonitoringSummary, responses=STAFF_ERRORS)
+def monitoring_summary(patient_id: UUID, staff: dict = Depends(current_staff), db: Session = Depends(get_db)):
+    """Averages over the last 14 days, and when the phone last sent anything."""
+    return compute_summary(db, get_patient(db, patient_id))
+
+
 @router.get("/patients/{patient_id}/monitoring/days/{day}", response_model=MonitoringDay, responses=STAFF_ERRORS)
 def monitoring_day(patient_id: UUID, day: date, staff: dict = Depends(current_staff), db: Session = Depends(get_db)):
     """One day: the model's score for each hour, the doses, and the check-ins."""
@@ -548,9 +580,9 @@ def monitoring_day(patient_id: UUID, day: date, staff: dict = Depends(current_st
 
     check_ins = []
     requests = db.scalars(
-        select(Message).where(
-            Message.patient_id == patient.id, Message.type == "checkin_request",
-            Message.created_at >= start, Message.created_at < end,
+        select(MessageRow).where(
+            MessageRow.patient_id == patient.id, MessageRow.type == "checkin_request",
+            MessageRow.created_at >= start, MessageRow.created_at < end,
         )
     ).all()
     answered_requests = set()
@@ -558,7 +590,7 @@ def monitoring_day(patient_id: UUID, day: date, staff: dict = Depends(current_st
         asked = as_utc(request.created_at)
         answer = as_utc(first_answer_after(db, patient.id, asked))
         answered_requests.add(answer)
-        check_ins.append(DayCheckIn(requested_at=asked, answered_at=answer))
+        check_ins.append(CheckIn(requested_at=asked, answered_at=answer))
     for response in db.scalars(
         select(QuestionnaireResponse).where(
             QuestionnaireResponse.patient_id == patient.id,
@@ -569,7 +601,7 @@ def monitoring_day(patient_id: UUID, day: date, staff: dict = Depends(current_st
         if answered in answered_requests:
             continue
         asked = as_utc(response.period_end) if response.period_end else answered
-        check_ins.append(DayCheckIn(requested_at=min(asked, answered), answered_at=answered))
+        check_ins.append(CheckIn(requested_at=min(asked, answered), answered_at=answered))
     check_ins.sort(key=lambda c: c.requested_at)
 
     return MonitoringDay(
@@ -599,7 +631,7 @@ def monitoring_trend(
     _, end = local_day_bounds(today, tz)
     off = off_hours_by_day(scored_hours(db, patient.id, start, end), tz)
     wear = wear_by_day(db, patient.id, start, end, tz)
-    summary = monitoring_summary(patient_id, staff, db)
+    summary = compute_summary(db, patient)
     return MonitoringTrend(
         timezone=PATIENT_TIMEZONE,
         off_hours_baseline=summary.off_hours_baseline,
@@ -608,3 +640,99 @@ def monitoring_trend(
             for d in sorted(set(off) | set(wear))
         ],
     )
+
+
+def main_medicine(db: Session, patient_id: UUID) -> Prescription | None:
+    """The patient's main Parkinson's medicine now: levodopa if prescribed, else the one taken most often."""
+    current = db.scalars(
+        select(Prescription).where(Prescription.patient_id == patient_id, Prescription.ended_at.is_(None))
+    ).all()
+    if not current:
+        return None
+    named = [m for m in current if any(word in m.name.lower() for word in MAIN_MEDICINE_NAMES)]
+    return max(named or current, key=lambda m: len(m.times or []))
+
+
+def percentile(values: list[float], share: float) -> float:
+    ordered = sorted(values)
+    position = (len(ordered) - 1) * share
+    low = int(position)
+    high = min(low + 1, len(ordered) - 1)
+    return ordered[low] + (ordered[high] - ordered[low]) * (position - low)
+
+
+def response_points(db: Session, patient_id: UUID, name: str, start: datetime, end: datetime) -> tuple[list[DoseResponsePoint], int]:
+    """The average tremor estimate at each step around the doses taken of this medicine (matched by
+    name, since a new prescription gives medicines new ids), with its 10th to 90th percentile."""
+    medicine_ids = select(Prescription.id).where(Prescription.patient_id == patient_id, Prescription.name == name)
+    doses = db.scalars(
+        select(DoseRow).where(
+            DoseRow.patient_id == patient_id,
+            DoseRow.medicine_id.in_(medicine_ids),
+            DoseRow.status == "taken",
+            DoseRow.taken_at >= start,
+            DoseRow.taken_at < end,
+        )
+    ).all()
+    if not doses:
+        return [], 0
+    reach = timedelta(minutes=DOSE_RESPONSE_MINUTES[-1] + 60)
+    hours = dict(scored_hours(db, patient_id, start - timedelta(hours=2), end + reach))
+    by_step: dict[int, list[float]] = {minutes: [] for minutes in DOSE_RESPONSE_MINUTES}
+    counted = 0
+    for dose in doses:
+        taken = as_utc(dose.taken_at)
+        found = False
+        for minutes in DOSE_RESPONSE_MINUTES:
+            moment = taken + timedelta(minutes=minutes)
+            risk = hours.get(moment.replace(minute=0, second=0, microsecond=0))
+            if risk is not None:
+                by_step[minutes].append(min(4.0, max(0.0, risk * 4)))
+                found = True
+        counted += found
+    points = [
+        DoseResponsePoint(
+            minutes=minutes,
+            tremor=round(sum(values) / len(values), 3),
+            tremor_low=round(percentile(values, 0.1), 3),
+            tremor_high=round(percentile(values, 0.9), 3),
+        )
+        for minutes, values in by_step.items()
+        if values
+    ]
+    return points, counted
+
+
+@router.get("/patients/{patient_id}/monitoring/dose-response", response_model=DoseResponse, responses=STAFF_ERRORS)
+def monitoring_dose_response(
+    patient_id: UUID,
+    days: int = Query(default=14, ge=1, le=90),
+    staff: dict = Depends(current_staff),
+    db: Session = Depends(get_db),
+):
+    """The tremor estimate from an hour before a dose of the main Parkinson's medicine to five hours
+    after, averaged over the last `days` days, and over the first week as the baseline. Hourly, like
+    the model; an hour with no score is left out."""
+    patient = get_patient(db, patient_id)
+    tz = ZoneInfo(PATIENT_TIMEZONE)
+    medicine = main_medicine(db, patient.id)
+    empty = DoseResponse(
+        medicine_name=medicine.name if medicine else None, period_days=days, doses_counted=0,
+        off_threshold=OFF_CUTOFF * 4, points=[], baseline_points=None,
+    )
+    if medicine is None:
+        return empty
+    today = utc_now().astimezone(tz).date()
+    start, _ = local_day_bounds(today - timedelta(days=days - 1), tz)
+    _, end = local_day_bounds(today, tz)
+    points, counted = response_points(db, patient.id, medicine.name, start, end)
+
+    baseline = None
+    enrolled = as_utc(patient.enrollment.enrolled_at) if patient.enrollment and patient.enrollment.enrolled_at else None
+    if enrolled is not None:
+        first = enrolled.astimezone(tz).date()
+        b_start, _ = local_day_bounds(first, tz)
+        _, b_end = local_day_bounds(first + timedelta(days=BASELINE_DAYS - 1), tz)
+        baseline_points, _ = response_points(db, patient.id, medicine.name, b_start, b_end)
+        baseline = baseline_points or None
+    return empty.model_copy(update={"doses_counted": counted, "points": points, "baseline_points": baseline})

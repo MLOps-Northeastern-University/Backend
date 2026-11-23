@@ -29,12 +29,13 @@ from pydantic import AwareDatetime, BaseModel, Field, field_validator, model_val
 from sqlalchemy import case, select
 from sqlalchemy.orm import Session
 
-from app import push
+from app.audit import record
 from app.auth import current_staff
 from app.config import settings
 from app.db import get_db
 from app.models import Appointment, Patient, PatientRequest, as_utc, utc_now
-from app.patient_data import care_team_for, parse_public_id, public_id
+from app.patient_data import add_message, care_team_for, parse_public_id, public_id
+from app.push import notify
 from app.routers.staff_live import PATIENT_TIMEZONE, STAFF_ERRORS, get_patient, patient_name
 
 router = APIRouter(prefix="/v1/staff", tags=["Care portal: appointments"])
@@ -43,6 +44,12 @@ BOOKABLE = ("appointment", "urgent_appointment")
 # Booking a time this far in the past is a mistake (a wrong date), not a late entry
 PAST_SLACK = timedelta(minutes=5)
 SCHEDULE_DAYS = 14
+# The message the patient gets with each answer
+REQUEST_TITLES = {
+    "scheduled": "Your appointment is booked",
+    "called_back": "Your care team called you back",
+    "closed": "Your request was closed",
+}
 
 
 # ---------- Shapes ----------
@@ -348,8 +355,16 @@ def answer_request(
     row.status = body.status
     row.note = body.note
     row.updated_at = utc_now()
+    # The answer also reaches the patient's messages, with the note
+    add_message(
+        db, patient.id, "request_update", REQUEST_TITLES[body.status],
+        body.note or ("See Care for the time and place." if body.status == "scheduled" else ""),
+    )
+    record(db, staff, "message.sent", patient_id=patient.id, detail=f"request answered: {body.status}")
     db.commit()
-    push.notify(patient.enrollment, push.CARE_PLAN_CHANGED)
+    if body.status == "scheduled":
+        notify(db, patient.id, "care_plan_changed")
+    notify(db, patient.id, "new_message")
     return request_out(db, row, patient)
 
 
@@ -396,8 +411,9 @@ def new_appointment(
     """Book an appointment the patient didn't ask for, such as a follow-up. It shows on their Care tab."""
     patient = get_patient(db, patient_id)
     row = book(db, patient, body, staff)
+    record(db, staff, "care_plan.replaced", patient_id=patient.id, detail="appointment added")
     db.commit()
-    push.notify(patient.enrollment, push.CARE_PLAN_CHANGED)
+    notify(db, patient.id, "care_plan_changed")
     return appointment_out(db, row, patient)
 
 
@@ -440,8 +456,9 @@ def change_appointment(
         team = (care_team_for(patient.enrollment) or [{}])[0] if patient.enrollment else {}
         row.type, row.video_url, row.location = "in_person", None, place or team.get("hospital")
     refuse_clash(db, row.with_whom, as_utc(row.start), as_utc(row.end), ignore=row.id)
+    record(db, staff, "care_plan.replaced", patient_id=patient.id, detail="appointment changed")
     db.commit()
-    push.notify(patient.enrollment, push.CARE_PLAN_CHANGED)
+    notify(db, patient.id, "care_plan_changed")
     return appointment_out(db, row, patient)
 
 
@@ -456,9 +473,12 @@ def cancel_appointment(
     """Cancel it. The app shows it as cancelled and stops its reminders. Cancelling twice is fine."""
     patient = get_patient(db, patient_id)
     row = own_appointment(db, patient, appointment_id)
+    if row.status == "cancelled":
+        return appointment_out(db, row, patient)
     row.status = "cancelled"
+    record(db, staff, "care_plan.replaced", patient_id=patient.id, detail="appointment cancelled")
     db.commit()
-    push.notify(patient.enrollment, push.CARE_PLAN_CHANGED)
+    notify(db, patient.id, "care_plan_changed")
     return appointment_out(db, row, patient)
 
 

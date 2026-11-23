@@ -1,4 +1,5 @@
 ﻿annotated-doc==0.0.5
+alembic==1.14.0
 annotated-types==0.8.0
 anyio==4.15.1
 CacheControl==0.14.4
@@ -27,6 +28,8 @@ httptools==0.9.0
 httpx==0.28.1
 hyperframe==6.1.0
 idna==3.20
+Mako==1.3.8
+MarkupSafe==3.0.2
 msgpack==1.2.3
 numpy==2.5.4
 opentelemetry-api==1.45.1

@@ -248,6 +248,6 @@ def test_the_phone_is_woken_when_the_care_team_changes_something(client, pushes)
     apt = client.post(f"/v1/staff/patients/{maria}/appointments", json={"start": at(next_weekday(), 11)}, headers=DOCTOR).json()
     client.post(f"/v1/staff/patients/{maria}/appointments/{apt['appointment_id']}/cancel", headers=DOCTOR)
     client.post(f"/v1/staff/patients/{maria}/check-in-requests", headers=DOCTOR)
-    assert [(token, kind) for _, token, kind in pushes] == [
+    assert pushes == [
         ("fcm-token-1234567890", "new_message"), ("fcm-token-1234567890", "care_plan_changed"),
         ("fcm-token-1234567890", "care_plan_changed"), ("fcm-token-1234567890", "checkin_requested")]

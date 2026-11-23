@@ -34,10 +34,6 @@ class Settings(BaseSettings):
     clinic_closes: str = "17:00"
     booking_slot_minutes: int = 30
 
-    # Wake the patient's phone (Firebase Cloud Messaging) when the care team changes something. Needs the
-    # Firebase key (FIREBASE_CREDENTIALS) and a phone that sent its push token.
-    push_enabled: bool = True
-
     # How long the one-time code on the discharge sheet stays valid.
     code_valid_hours: int = 72
 
@@ -88,6 +84,18 @@ class Settings(BaseSettings):
     # MLModel's drift workflow turns each into a GitHub issue (24 h to reject, then it retrains).
     drift_reports: str = "gs://team17-mlops-neu-training-data/drift"
 
+    # ---- care portal and patient app ----
+    # Send push notifications (Firebase Cloud Messaging) to the patient app: a type only, never
+    # health data (app/push.py). Off on a laptop and in tests; on in the deployed API.
+    push_enabled: bool = False
+    # Where staff accounts live (app/staff_directory.py): "firebase" creates and changes real
+    # Firebase accounts; "local" keeps them in the database only, for a laptop with DEV_AUTH and
+    # for tests.
+    staff_directory: str = "firebase"
+    # Days a patient's monitoring data is kept after monitoring ends, then deleted by
+    # scripts/end_and_purge.py. Visits and signed notes are clinical records and are kept.
+    data_retention_days: int = 30
+
     # Laptop only, never on Cloud Run. Accept bearer tokens starting with "dev-"
     # as anonymous patients without asking Firebase, so a phone can test against
     # a local API before the team's Firebase project is set up.
@@ -98,6 +106,13 @@ class Settings(BaseSettings):
     dev_tools: bool = False
 
     model_config = SettingsConfigDict(env_file=".env")
+
+    @field_validator("staff_directory")
+    @classmethod
+    def check_staff_directory(cls, value: str) -> str:
+        if value not in ("firebase", "local"):
+            raise ValueError('STAFF_DIRECTORY must be "firebase" or "local".')
+        return value
 
     @field_validator("cors_origins")
     @classmethod

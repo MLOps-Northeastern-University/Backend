@@ -1,17 +1,25 @@
+from datetime import timedelta
+
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.db import get_db
 from app.firebase import NOT_SIGNED_IN, verify_firebase_token
-from app.models import Enrollment
+from app.models import Enrollment, StaffAccount, utc_now
 
 bearer = HTTPBearer(auto_error=False)
 
 # Firebase accounts marked with one of these roles can use the care portal
-STAFF_ROLES = {"nurse", "doctor"}
+STAFF_ROLES = {"nurse", "doctor", "admin"}
+# Of those, the ones that see patients. Admins manage accounts, models and settings, and see no
+# patient data.
+CLINICIAN_ROLES = {"nurse", "doctor"}
+# A sign-in counts as a new one (and is written to the audit log) after this long away
+NEW_SIGN_IN_AFTER = timedelta(hours=8)
 
 # Laptop testing only (DEV_AUTH): "dev-staff:<email>" signs in as a care team
 # member with that email, so the care portal can use a local API before the
@@ -66,19 +74,65 @@ def current_enrollment(
     return enrollment
 
 
-def current_staff(user: dict = Depends(firebase_user)) -> dict:
-    """Staff check: a hospital account, signed in the hospital way,
-    and marked as a nurse or doctor."""
+def hospital_user(user: dict = Depends(firebase_user), db: Session = Depends(get_db)) -> dict:
+    """Staff check 1: a hospital account, signed in the hospital way. Its staff row (app/models.py
+    StaffAccount) is made on the first sign-in, and its role and disabled flag win over the token's,
+    so an admin's change takes effect at once rather than when the token runs out."""
     provider = user.get("firebase", {}).get("sign_in_provider")
     email = user.get("email", "").lower()
     domain = email.rsplit("@", 1)[-1] if "@" in email else ""
 
-    # 1. Hospital sign-in method and hospital email (no personal Gmail)
+    # Hospital sign-in method and hospital email (no personal Gmail)
     if provider not in settings.staff_sign_in_providers or domain not in settings.staff_email_domains:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Please sign in with your hospital account.")
 
-    # 2. Given a staff role by an admin
-    if user.get("role") not in STAFF_ROLES:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "This account can't use the care portal.")
+    token_role = user.get("role") if user.get("role") in STAFF_ROLES else None
+    account = db.get(StaffAccount, user["uid"])
+    now = utc_now()
+    if account is None:
+        account = StaffAccount(
+            uid=user["uid"],
+            email=email,
+            display_name=(user.get("name") or email.split("@", 1)[0])[:100],
+            role=token_role,
+        )
+        db.add(account)
+        try:
+            db.flush()
+        except IntegrityError:
+            # Two first requests at once, or the email moved to a new account: use what is there
+            db.rollback()
+            account = db.get(StaffAccount, user["uid"])
+            if account is None:
+                raise HTTPException(status.HTTP_409_CONFLICT, "Another account uses this email.") from None
+    elif not account.managed:
+        account.role = token_role
+    if account.disabled:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "This account has been turned off.")
 
+    last = account.last_sign_in_at
+    if last is not None and last.tzinfo is None:
+        last = last.replace(tzinfo=now.tzinfo)
+    if last is None or now - last > NEW_SIGN_IN_AFTER:
+        from app.audit import record  # here, since app.audit needs this module's names
+
+        record(db, {**user, "email": email, "name": account.display_name}, "signed_in")
+    if last is None or now - last > timedelta(minutes=5):
+        account.last_sign_in_at = now
+    db.commit()
+
+    return {**user, "email": email, "name": account.display_name, "role": account.role}
+
+
+def current_staff(user: dict = Depends(hospital_user)) -> dict:
+    """Staff check 2, for anything showing patients: a nurse or doctor."""
+    if user.get("role") not in CLINICIAN_ROLES:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "This account can't use the care portal.")
+    return user
+
+
+def current_admin(user: dict = Depends(hospital_user)) -> dict:
+    """Staff check 2, for the admin area: an admin."""
+    if user.get("role") != "admin":
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Only admins can do this.")
     return user

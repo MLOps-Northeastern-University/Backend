@@ -255,7 +255,7 @@ def test_monitoring_cant_be_shortened_to_before_today(client, db, sign_in, nurse
     today = client.patch(f"/v1/staff/patients/{patient_id}", json={"monitoring_days": 10})
 
     assert too_short.status_code == 422
-    assert "day 10" in too_short.json()["detail"]
+    assert "10 days" in too_short.json()["detail"]
     assert today.status_code == 200 and today.json()["monitoring_days"] == 10
 
 

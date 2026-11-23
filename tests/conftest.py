@@ -22,6 +22,9 @@ os.environ["DATABASE_URL"] = test_database_url
 os.environ.setdefault("SECRET_KEY", "test-only-secret-key")
 # The care portal's local address, so tests/test_cors.py can check the browser rules
 os.environ["CORS_ORIGINS"] = '["http://localhost:5173"]'
+# Staff accounts in the database only, and no pushes: tests never call Firebase
+os.environ["STAFF_DIRECTORY"] = "local"
+os.environ["PUSH_ENABLED"] = "false"
 
 from fastapi.testclient import TestClient
 
@@ -29,22 +32,6 @@ from app import models  # noqa: F401  (loads the table descriptions)
 from app.auth import firebase_user
 from app.db import Base, SessionLocal, engine
 from app.main import app
-
-
-@pytest.fixture(autouse=True)
-def pushes(monkeypatch):
-    """Pushes are recorded, never sent to Firebase, and sent at once instead of on a thread."""
-    from app import push
-
-    sent: list[tuple[str, str, str]] = []
-
-    class Now:
-        def submit(self, fn, *args):
-            fn(*args)
-
-    monkeypatch.setattr(push, "_pool", Now())
-    monkeypatch.setattr(push, "deliver", lambda enrollment_id, token, kind: sent.append((enrollment_id, token, kind)))
-    return sent
 
 
 @pytest.fixture(autouse=True)
@@ -113,3 +100,24 @@ def nurse_user():
         "role": "nurse",
         "firebase": {"sign_in_provider": "password"},
     }
+
+
+@pytest.fixture
+def dev_auth(monkeypatch):
+    """Sign in with DEV_AUTH tokens: "dev-staff:<email>" for staff (nurse.*, admin.*, else a
+    doctor) and "dev-<anything>" for a phone."""
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "dev_auth", True)
+
+
+@pytest.fixture
+def pushes(monkeypatch):
+    """Turn pushes on, and collect what would be sent instead of calling Firebase."""
+    from app import push
+    from app.config import settings
+
+    sent = []
+    monkeypatch.setattr(settings, "push_enabled", True)
+    monkeypatch.setattr(push, "deliver", lambda token, push_type: sent.append((token, push_type)))
+    return sent

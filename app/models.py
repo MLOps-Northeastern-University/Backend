@@ -83,6 +83,11 @@ class Enrollment(Base):
     # When and why monitoring ended (the patient stopped sharing, or the care team ended it)
     ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     end_reason: Mapped[str | None] = mapped_column(String(40))
+    # The care team's own words when they end it (POST /v1/staff/patients/{id}/end-monitoring).
+    # May be clinical, so it stays here and never goes in the audit log.
+    end_note: Mapped[str | None] = mapped_column(String(500))
+    # When the patient's monitoring data was deleted, after DATA_RETENTION_DAYS (scripts/end_and_purge.py)
+    purged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     # [{"doctor": ..., "hospital": ..., "clinic_phone": ..., "hours": ...}], shown on the app's Care tab
     care_team: Mapped[list[dict] | None] = mapped_column(JSON)
@@ -95,6 +100,13 @@ class Enrollment(Base):
     # so a phone mid-rollout or rolling back isn't stuck.
     model_id: Mapped[str | None] = mapped_column(String(100))
     previous_model_id: Mapped[str | None] = mapped_column(String(100))
+
+    # The patient's own alert thresholds (app/flags.py), as in ClinicSetting.default_alert_thresholds.
+    # Empty means the clinic's defaults, which follow any change an admin makes to them.
+    alert_thresholds: Mapped[dict | None] = mapped_column(JSON)
+    # Who last changed the care plan (watch wrist or thresholds) in the care portal, and when
+    care_plan_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    care_plan_updated_by: Mapped[str | None] = mapped_column(String(200))
 
     patient: Mapped[Patient] = relationship(back_populates="enrollment")
 
@@ -540,3 +552,139 @@ class StaffThreadRead(Base):
     patient_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("patients.id"), primary_key=True)
     read_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     read_by: Mapped[str | None] = mapped_column(String(128))
+
+
+# ---------- Care portal: staff, audit and clinic settings ----------
+
+
+class StaffAccount(Base):
+    """A care portal account. Firebase signs people in; this row says what they may do. A row is
+    made when an admin invites someone, or the first time a staff member signs in. Its role and
+    disabled flag win over the role in the Firebase token, so a change takes effect at once."""
+
+    __tablename__ = "staff"
+
+    uid: Mapped[str] = mapped_column(String(128), primary_key=True)
+    email: Mapped[str] = mapped_column(String(254), unique=True)
+    display_name: Mapped[str] = mapped_column(String(100))
+    # nurse, doctor or admin; empty for no access
+    role: Mapped[str | None] = mapped_column(String(20))
+    disabled: Mapped[bool] = mapped_column(default=False)
+    # True once an admin invited or changed the account: from then on its role here is the one that
+    # counts. Until then the role follows the Firebase token (scripts/set_staff_role.py).
+    managed: Mapped[bool] = mapped_column(default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    last_sign_in_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class AuditEntry(Base):
+    """Who did what, for the admin's audit log. IDs and field names only: never a patient's name,
+    clinical values, message text or a question to the assistant."""
+
+    __tablename__ = "audit_log"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, index=True)
+    actor_uid: Mapped[str] = mapped_column(String(128))
+    actor_email: Mapped[str] = mapped_column(String(254))
+    actor_name: Mapped[str] = mapped_column(String(100))
+    # Like patient.viewed or model.rollout (app/audit.py lists them)
+    action: Mapped[str] = mapped_column(String(40), index=True)
+    # No foreign key: the entry outlives a deleted patient
+    patient_id: Mapped[uuid.UUID | None] = mapped_column(index=True)
+    detail: Mapped[str | None] = mapped_column(String(300))
+
+
+class ClinicSetting(Base):
+    """The clinic's settings, one row (id 1). Missing until an admin first saves them; until then
+    app/clinic.py's defaults apply."""
+
+    __tablename__ = "clinic_settings"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    clinic_name: Mapped[str] = mapped_column(String(100))
+    default_monitoring_days: Mapped[int] = mapped_column()
+    # {"off_hours_increase": 1, "dyskinesia_hours": 2, "missed_dose_share": 0.2, "low_wear_share": 0.6}
+    default_alert_thresholds: Mapped[dict] = mapped_column(JSON)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_by: Mapped[str] = mapped_column(String(100))
+
+
+# ---------- Care portal: visits and notes ----------
+
+
+class Visit(Base):
+    """One clinic or video visit: started by anyone on the care team, saved as it is filled in, and
+    signed by a doctor, which locks it. Signed visits are kept: never edited or deleted. The
+    rest tremor score at a known time is the label the watch's estimate is compared with."""
+
+    __tablename__ = "visits"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    patient_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("patients.id"), index=True)
+
+    visited_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    setting: Mapped[str] = mapped_column(String(10))  # clinic or video
+    medication_state: Mapped[str | None] = mapped_column(String(5))  # on or off
+    last_dose_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    # MDS-UPDRS: totals and scores only, never the scale's item wording
+    updrs_part3_total: Mapped[int | None] = mapped_column()
+    rest_tremor_score: Mapped[int | None] = mapped_column()
+    dyskinesia_during_exam: Mapped[str | None] = mapped_column(String(12))
+    off_hours_per_day: Mapped[float | None] = mapped_column(Float)
+    dyskinesia_hours_per_day: Mapped[float | None] = mapped_column(Float)
+    hoehn_yahr: Mapped[float | None] = mapped_column(Float)
+    falls_since_last_visit: Mapped[int | None] = mapped_column()
+    freezing_of_gait: Mapped[bool | None] = mapped_column()
+    # {"systolic": 128, "diastolic": 80}
+    bp_lying: Mapped[dict | None] = mapped_column(JSON)
+    bp_standing: Mapped[dict | None] = mapped_column(JSON)
+    # {"mood": "no_concern", "psychosis": "not_asked", ...}
+    screening: Mapped[dict] = mapped_column(JSON)
+    moca_score: Mapped[int | None] = mapped_column()
+    exercise_advised: Mapped[bool] = mapped_column(default=False)
+    referrals: Mapped[list[str]] = mapped_column(JSON, default=list)
+    plan: Mapped[str] = mapped_column(String(2000), default="")
+    next_visit_on: Mapped[date | None] = mapped_column(Date, index=True)
+    note: Mapped[str] = mapped_column(String(5000), default="")
+
+    # in_progress or signed
+    status: Mapped[str] = mapped_column(String(20), default="in_progress")
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    started_by: Mapped[str] = mapped_column(String(128))
+    started_by_name: Mapped[str] = mapped_column(String(100))
+    signed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    signed_by: Mapped[str | None] = mapped_column(String(128))
+    signed_by_name: Mapped[str | None] = mapped_column(String(100))
+
+
+class ClinicianNote(Base):
+    """A phone call or general note about a patient. A draft is its author's own until signed;
+    a signed note is kept, and changes come as addenda."""
+
+    __tablename__ = "clinician_notes"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    patient_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("patients.id"), index=True)
+    kind: Mapped[str] = mapped_column(String(10))  # phone or general
+    body: Mapped[str] = mapped_column(String(5000))
+    author_uid: Mapped[str] = mapped_column(String(128))
+    author_name: Mapped[str] = mapped_column(String(100))
+    author_role: Mapped[str] = mapped_column(String(10))  # nurse or doctor
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    signed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class NoteAddendum(Base):
+    """Something added to a signed note."""
+
+    __tablename__ = "note_addenda"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    note_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("clinician_notes.id"), index=True)
+    body: Mapped[str] = mapped_column(String(2000))
+    author_uid: Mapped[str] = mapped_column(String(128))
+    author_name: Mapped[str] = mapped_column(String(100))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)

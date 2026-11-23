@@ -1,59 +1,80 @@
-"""Wake the patient's phone when the care team changes something for them.
+"""Push notifications to the patient app (Firebase Cloud Messaging).
 
-A push carries only what changed (the app's core/api/Push.java types), never health data: the phone then syncs
-and fetches the details with its own sign-in. Sent through Firebase Cloud Messaging to the token the app gave
-with POST /v1/me/push-token, off the request's thread, so a slow or failed push never slows or fails the call.
-A token Firebase no longer knows is forgotten. Pushes can be late or lost; the phone's periodic sync covers that.
+A push is a data message with one field, its type, and nothing else: no name, no health data, no
+message text. The app reads the type and syncs the matching part with its own sign-in
+(AndroidApp: PushHandler.java). Pushes can be late or lost; the app's hourly sync covers that, so
+a push that fails here is logged and dropped, never retried and never an error for the caller.
+
+The types are the ones the app knows (AndroidApp core/api/Push.java), listed in PushType.
 """
 import logging
-from concurrent.futures import ThreadPoolExecutor
+from typing import Literal
+from uuid import UUID
+
+from sqlalchemy.orm import Session
 
 from app.config import settings
+from app.models import Enrollment
 
-log = logging.getLogger(__name__)
+log = logging.getLogger("uvicorn.error")
 
-CARE_PLAN_CHANGED = "care_plan_changed"   # appointments, medicines, monitoring days, request answers
-NEW_MESSAGE = "new_message"
-CHECKIN_REQUESTED = "checkin_requested"
-LAB_ADDED = "lab_added"
-
-_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="push")
-
-
-def notify(enrollment, kind: str) -> None:
-    """Queue a push of this kind to the enrollment's phone, if it has given a push token."""
-    if enrollment is None or not enrollment.push_token or not settings.push_enabled:
-        return
-    _pool.submit(deliver, str(enrollment.id), enrollment.push_token, kind)
+PushType = Literal[
+    "care_plan_changed",  # medicines, care team, appointments, monitoring days, watch settings
+    "new_message",  # a message from the care team, or an answer to a request
+    "checkin_requested",  # the care team asks for a check-in now
+    "model_available",  # a new phone model to download (a rollout or a rollback)
+    "lab_added",  # a new lab result
+    "enrollment_ended",  # monitoring ended; the app checks with the API, then deletes its data
+]
 
 
-def deliver(enrollment_id: str, token: str, kind: str) -> None:
-    """Send one push. Replaced in tests, which never call Firebase."""
+def deliver(token: str, push_type: str) -> None:
+    """Send one data message. Raises what Firebase raises; notify() handles it."""
     from firebase_admin import messaging
 
     from app.firebase import init_firebase
 
-    try:
-        init_firebase()
-        messaging.send(messaging.Message(
+    init_firebase()
+    messaging.send(
+        messaging.Message(
+            data={"type": push_type},
             token=token,
-            data={"type": kind},
-            android=messaging.AndroidConfig(priority="high", ttl=3600),
-        ))
-        log.info("push sent: %s", kind)
-    except messaging.UnregisteredError:
-        forget(enrollment_id, token)
-    except Exception as error:  # noqa: BLE001 - a push is best effort; the next sync brings the same change
-        log.warning("push failed: %s", type(error).__name__)
+            android=messaging.AndroidConfig(priority="high", ttl=24 * 3600),
+        )
+    )
 
 
-def forget(enrollment_id: str, token: str) -> None:
-    """The app was removed or its token changed: stop sending to the old one."""
-    from app.db import SessionLocal
-    from app.models import Enrollment
-
-    with SessionLocal() as db:
-        row = db.get(Enrollment, enrollment_id)
-        if row is not None and row.push_token == token:
-            row.push_token = None
+def notify(db: Session, patient_id: UUID, push_type: PushType, even_if_ended: bool = False) -> bool:
+    """Tell the patient's phone that something changed. Call it after the change is committed.
+    True when a push went out. Nothing is sent with PUSH_ENABLED off, without a push token, or
+    to a phone whose monitoring has ended (except enrollment_ended itself)."""
+    if not settings.push_enabled:
+        return False
+    enrollment = db.query(Enrollment).filter(Enrollment.patient_id == patient_id).one_or_none()
+    if enrollment is None or not enrollment.push_token:
+        return False
+    if enrollment.status != "active" and not even_if_ended:
+        return False
+    try:
+        deliver(enrollment.push_token, push_type)
+        return True
+    except Exception as error:  # noqa: BLE001  (a push must never fail the request)
+        if type(error).__name__ in ("UnregisteredError", "SenderIdMismatchError"):
+            # The app was uninstalled or its token replaced: forget it until the app sends a new one
+            enrollment.push_token = None
             db.commit()
+        log.warning("Push %s not sent: %s", push_type, type(error).__name__)
+        return False
+
+
+def notify_token(token: str | None, push_type: PushType) -> bool:
+    """Push to a token already taken from an enrollment, for when the enrollment no longer holds it
+    (ending monitoring clears the token, but the phone still needs to hear enrollment_ended)."""
+    if not settings.push_enabled or not token:
+        return False
+    try:
+        deliver(token, push_type)
+        return True
+    except Exception as error:  # noqa: BLE001
+        log.warning("Push %s not sent: %s", push_type, type(error).__name__)
+        return False
