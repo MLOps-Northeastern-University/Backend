@@ -360,7 +360,7 @@ def answer_request(
         db, patient.id, "request_update", REQUEST_TITLES[body.status],
         body.note or ("See Care for the time and place." if body.status == "scheduled" else ""),
     )
-    record(db, staff, "message.sent", patient_id=patient.id, detail=f"request answered: {body.status}")
+    record(db, staff, "request.answered", patient_id=patient.id, detail=body.status)
     db.commit()
     if body.status == "scheduled":
         notify(db, patient.id, "care_plan_changed")
