@@ -2,7 +2,7 @@
 
 The server side of MedNova. It receives data from the patient app, stores it per patient, and serves it to Careportal. Later it will also run the model from MLModel on incoming data.
 
-> **Status:** in development. Sign-in, enrollment, every call the patient app makes, and the first Careportal endpoints are built. A local `/dev` page shows what a phone sends and can send things back. Pushes, Cloud Storage, and running the model on the server come next.
+> **Status:** in development. Sign-in, enrollment, every call the patient app makes, every endpoint Careportal proposed (patients and flags, monitoring, messages, care plan, visits and notes, the admin area, and a stub of the assistant), server scoring, pushes, data deletion, migrations and a Cloud Run deploy workflow are built. A local `/dev` page shows what a phone sends and can send things back. Cloud Storage for watch data and lab PDFs comes next.
 
 ## What this repo does
 
@@ -11,7 +11,11 @@ The server side of MedNova. It receives data from the patient app, stores it per
 - Lets Careportal create patients and view their details
 - Gives the patient app its care plan: the patient's conditions and condition packs
 - Accepts health readings, watch data, doses, check-ins, requests, and model results from the patient app
-- Sends the app its care team, appointments, messages, lab results, and which model to run
+- Sends the app its care team, appointments, messages, lab results, and which model to run, with a push (a type only, never health data) when one changes
+- Flags patients who need review for the care portal's list, from the same numbers as their monitoring page
+- Keeps visits and clinician notes, signed by a doctor
+- Lets admins manage staff accounts, read the audit log, roll phone models out and back, and set the clinic's defaults
+- Ends monitoring when its days run out, and deletes the patient's monitoring data `DATA_RETENTION_DAYS` later
 
 ## Related repos
 
@@ -43,9 +47,26 @@ Fill in `.env` (see **Configuration**), then start the database and the API:
 
 ```powershell
 docker compose up -d db
-python -m scripts.create_tables
+alembic upgrade head
 uvicorn app.main:app --reload
 ```
+
+## Database migrations
+
+The tables are described in `app/models.py`, and Alembic (`migrations/`) changes a database to match. A deployed database is only ever changed this way; the deploy workflow runs `alembic upgrade head` before each new version.
+
+**First time only (one person, then commit the file):** there's no migration yet. Against an empty database, generate the first one from the models:
+
+```powershell
+docker compose exec db createdb -U mednova mednova_migrations
+$env:DATABASE_URL = "postgresql+psycopg://mednova:mednova_dev@localhost:5432/mednova_migrations"
+alembic revision --autogenerate -m "initial tables"
+alembic upgrade head
+```
+
+**After changing a model:** `alembic revision --autogenerate -m "what changed"`, read the file it writes in `migrations/versions/` (autogenerate misses renames, and new required columns on tables with rows need a default), then `alembic upgrade head`. Commit the migration with the model change.
+
+On a laptop, `python -m scripts.reset_db` (drop everything and recreate from the models) still works for throwaway data. Tests build their tables straight from the models.
 
 Open <http://127.0.0.1:8000/docs> to see and try every endpoint.
 
@@ -214,6 +235,16 @@ For local development you also need the Firebase service account key, saved in t
 
 `CORS_ORIGINS` lists the web addresses whose pages may call the API from a browser, which is the care portal. Locally that's `["http://localhost:5173"]`, Careportal's development server. On Cloud Run, set it to the deployed portal's address. Write each address as a scheme and host, with a port if it has one, and no path or trailing slash, because the browser sends exactly that. The API won't start with `"*"` or a malformed address. Left empty, no web page can call the API, and the phone works either way since it isn't a browser.
 
+Three more settings, with their laptop values in `.env.example`:
+
+| Setting | Default | What |
+|---|---|---|
+| `PUSH_ENABLED` | `false` | Send pushes to the patient app. On in the deployed API only |
+| `STAFF_DIRECTORY` | `firebase` | `firebase` creates and changes real Firebase accounts from the admin area; `local` keeps staff in the database only, for a laptop with `DEV_AUTH` |
+| `DATA_RETENTION_DAYS` | `30` | Days monitoring data is kept after monitoring ends |
+
+An invite emails a password link through Firebase, which needs `FIREBASE_WEB_API_KEY`.
+
 ## Scoring with the released model
 
 The server scores each Parkinson's patient's hours with the model the MLModel pipeline released, so the care portal's OFF hours are the real model's (`app/scoring/`). A new release is picked up with no change here: the Backend scores with whatever version the registry's `active.json` names.
@@ -283,6 +314,30 @@ Every request except `/healthz` sends `Authorization: Bearer <Firebase ID token>
 | `GET /v1/staff/patients` | Careportal | Lists patients, with search and status filter |
 | `GET /v1/staff/patients/{id}` | Careportal | Shows one patient, with their current medicines |
 | `PUT /v1/staff/patients/{id}/prescription` | Careportal | Replaces the patient's medicines (old ones kept as history) |
+| `GET /v1/staff/patients` | Careportal | Also: each row's `age`, `sex` and `flag`, most urgent first, filtered with `flag_group` |
+| `POST /v1/staff/patients/search` | Careportal | The same list, with the search in the body so names stay out of URLs and logs |
+| `PATCH /v1/staff/patients/{id}` | Careportal | Corrects the name or phone, changes the monitoring days, or sets the affected side and DBS |
+| `GET`, `PUT /v1/staff/patients/{id}/care-plan` | Careportal | The watch wrist and alert thresholds (the clinic's defaults until set) |
+| `POST /v1/staff/patients/{id}/end-monitoring` | Careportal | Ends monitoring now, with a reason; the phone gets a push |
+| `GET /v1/staff/patients/{id}/monitoring/dose-response` | Careportal | The tremor estimate from an hour before a dose of the main medicine to five hours after |
+| `GET`, `PUT /v1/staff/patients/{id}/care-team` | Careportal (no screen yet) | The contacts on the app's Care tab |
+| `GET`, `POST /v1/staff/patients/{id}/appointments`, `POST .../appointments/{apt_id}/cancel` | Careportal (no screen yet) | Appointments on the app's Care tab |
+| `GET`, `POST /v1/staff/patients/{id}/labs` | Careportal (no screen yet) | Lab results, with a PDF as base64 |
+| `GET /v1/staff/patients/{id}/requests`, `POST .../requests/{req_id}/answer` | Careportal (no screen yet) | The patient's appointment and call back requests, and the answer |
+| `GET`, `POST /v1/staff/patients/{id}/visits`, `PATCH`, `DELETE .../visits/{visit_id}`, `POST .../sign` | Careportal | Visits: started by anyone, signed by a doctor, then locked |
+| `GET /v1/staff/visits/due?on=` | Careportal | Patients whose last visit booked that day |
+| `GET`, `POST /v1/staff/patients/{id}/notes`, `PATCH`, `DELETE .../notes/{note_id}`, `POST .../addenda` | Careportal | Phone and general notes: drafts, signing, addenda |
+| `POST /v1/staff/patients/{id}/assistant/questions` | Careportal | A stub: answers by topic from the patient's data, with sources, until a language model is chosen |
+| `GET`, `POST /v1/admin/staff`, `PATCH /v1/admin/staff/{uid}` | Careportal admin | Staff accounts: invite, role, turn off |
+| `GET /v1/admin/audit` | Careportal admin | Who did what: IDs only |
+| `GET /v1/admin/models`, `POST .../{id}/rollout`, `POST .../{id}/rollback` | Careportal admin | Phone model families: live version, canary, health, drift |
+| `GET`, `PUT /v1/admin/settings` | Careportal admin | Clinic name, default monitoring days and alert thresholds |
+
+Staff endpoints need a `nurse` or `doctor` role; `/v1/admin` needs `admin`, and admins see no patient data. A staff member's row in the `staff` table is made at their first sign-in; once an admin has changed it, its role and "turned off" win over the Firebase token at once.
+
+**Pushes** (`app/push.py`, on with `PUSH_ENABLED=true`): `new_message` (a message, an answered request), `checkin_requested`, `care_plan_changed` (prescription, monitoring days, watch wrist, care team, appointments), `lab_added`, `model_available` (a rollout or rollback) and `enrollment_ended`. A push carries only its type. A push that fails is logged and dropped; the app's hourly sync covers it.
+
+**Data deletion** (`app/retention.py`, nightly `scripts/end_and_purge.py`): ends monitoring whose days have run out, and `DATA_RETENTION_DAYS` (30 by default; 0 deletes at the next run) after monitoring ends, deletes everything the phone sent and everything sent to it. The care team's clinical record stays: the patient as registered, prescriptions, visits and signed notes. `--dry-run` says what it would do.
 
 ## Checks
 
@@ -306,7 +361,7 @@ Dependabot opens PRs to keep the workflows' actions up to date.
 
 To run the Markdown check locally: `npx markdownlint-cli2 "**/*.md"`
 
-**CD is planned:** once the Google Cloud project is ready, merges to `main` will deploy the API to Cloud Run automatically.
+**CD:** [.github/workflows/deploy.yml](.github/workflows/deploy.yml) deploys every merge to `main` to Cloud Run: image, migrations, the API, and its four scheduled jobs. It is skipped until the repository variables are set; setup is in [docs/DEPLOY.md](docs/DEPLOY.md).
 
 ## Contributions
 
@@ -325,6 +380,7 @@ Newest first. One row per merged PR.
 
 | Date | Who | What changed | PR |
 |---|---|---|---|
+| 2026-11-21 | (fill in) | Every endpoint Careportal proposed: patient list flags, urgency sort and POST search; one PATCH for corrections, monitoring days, side and DBS; care plan; end monitoring; dose response; visits and notes; the admin area (staff, audit log, phone model rollout and rollback, clinic settings); an assistant stub. Staff versions of the /dev forms (care team, appointments, labs, request answers). Pushes for every change the app listens for. Nightly end of monitoring windows and deletion of monitoring data. `staff` table and audit log on every staff action. Alembic migrations, a Cloud Run deploy workflow and docs/DEPLOY.md | — |
 | 2026-11-21 | Shaikh Basim | The deploy target recorded as decided (`ARCHITECTURE.md` §6): Cloud Run, with the API as a service and the scoring as jobs from the same image, set up as Terraform in MLModel's `infra/` | (this PR) |
 | 2026-11-18 | Sam Selvaraj | Scoring with the released model on the server (`app/scoring/`): any model family, its inputs built with the MLModel pipelines' own code, each ended hour scored once per version and used by the portal's OFF hours; the nightly prediction-drift check and its retrain report; the patient's affected side and DBS (`PATCH /v1/staff/patients/{id}`); one CORS setting, empty by default | (this PR) |
 | 2026-11-09 | Ayush Varma | Added the care portal's live view of the phone (`app/routers/staff_live.py`): inbox, messages both ways, check-in requests, and monitoring summary, day and trend; dev care team sign-in (`dev-staff:`), CORS for the portal, `scripts/simulate_stream.py`, and screenshots of a live run | - |

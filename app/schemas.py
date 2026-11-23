@@ -360,11 +360,24 @@ class CreatePatientRequest(BaseModel):
         return list(dict.fromkeys(conditions))
 
 
-class UpdatePatientRequest(BaseModel):
-    """What the care team can change after creating a patient. Fields left out stay as they are."""
+class PatientUpdate(BaseModel):
+    """What the care team can change after creating a patient: corrections to the name or phone,
+    the length of monitoring, and for Parkinson's the side it affects more and DBS. Fields left
+    out stay as they are."""
 
+    full_name: str = Field(default=None, min_length=1, max_length=200)
+    phone: str = Field(default=None, min_length=7, max_length=30, pattern=r"^[0-9+\-() ]+$")
+    monitoring_days: int = Field(default=None, ge=1, le=90)
     affected_side: Side | None = None
     dbs: bool | None = None
+
+    @field_validator("full_name", "phone", "monitoring_days")
+    @classmethod
+    def not_null(cls, value):
+        # These can be left out, but not cleared
+        if value is None:
+            raise ValueError("can't be empty")
+        return value
 
 
 class CreatePatientResponse(BaseModel):
@@ -378,6 +391,13 @@ class CreatePatientResponse(BaseModel):
 EnrollmentStatus = Literal["pending", "active", "ended"]
 
 
+class PatientFlagOut(BaseModel):
+    """The patient's most important flag right now (app/flags.py). The portal picks the words."""
+
+    kind: str
+    value: float | None = None
+
+
 class PatientSummary(BaseModel):
     """One row in the dashboard's patient list."""
 
@@ -388,6 +408,23 @@ class PatientSummary(BaseModel):
     code_expired: bool
     created_at: datetime
     enrolled_at: datetime | None
+    age: int | None = None
+    sex: Sex | None = None
+    # None when the patient isn't being monitored (pending or ended)
+    flag: PatientFlagOut | None = None
+
+
+FlagGroup = Literal["needs_review", "data_issue"]
+
+
+class PatientSearch(BaseModel):
+    """POST /v1/staff/patients/search: the list's filters in the body, so names stay out of URLs and logs."""
+
+    search: str | None = Field(default=None, max_length=100)
+    status: EnrollmentStatus | None = None
+    flag_group: FlagGroup | None = None
+    limit: int = Field(default=50, ge=1, le=100)
+    offset: int = Field(default=0, ge=0)
 
 
 class PatientList(BaseModel):
@@ -426,7 +463,7 @@ class PrescriptionUpdate(BaseModel):
     medicines: list[Medicine] = Field(max_length=20)
 
 
-class ModelList(BaseModel):
+class PhoneModelList(BaseModel):
     """The models the phone should have, one per pack that has one."""
 
     models: list[dict]
