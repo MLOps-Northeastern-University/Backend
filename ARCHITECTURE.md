@@ -107,17 +107,15 @@ _Recorded 2026-11-21 from what is built · Owner: (fill in)_
 
 ## 6. Deploy target on GCP (all repos)
 
-_Owner: TBD · Decide by: TBD_
+_Decided · Owner: Shaikh Basim · Date: 2026-11-21_
 
 | Option | Good | Bad |
 |---|---|---|
 | Cloud Run | Simple. Scales to zero. Cheap. | Not Kubernetes, which the syllabus lists |
 | GKE Autopilot | Kubernetes, matching the syllabus | More setup and upkeep |
 
-Ask the TA whether Cloud Run counts for the Deployment grade before deciding.
-
-**Decision:** _TBD_
-**Why:** —
+**Decision:** Cloud Run, in `team17-mlops-neu` (`us-central1`). The API is a Cloud Run service (`api`); the scoring (§4) runs as Cloud Run jobs from the same image (`score-hours` hourly, `check-drift` nightly), started by Cloud Scheduler; the database is Cloud SQL `mednova-db`. All of it is Terraform in MLModel's `infra/`, next to the hosted MLflow, which already runs on Cloud Run.
+**Why:** The TA confirmed Cloud Run counts for the Deployment grade. It runs the same container we test locally, scales to zero so idle time is free, and has jobs for work that runs on a schedule rather than per request, which is how scoring runs. MLflow already runs there, so the setup (Cloud SQL, Secret Manager, Workload Identity Federation) is one the team has built before. GKE would add a cluster to set up and keep running, for no gain at our size.
 
 _Recorded 2026-11-21 from what is built · Owner: (fill in)_
 
