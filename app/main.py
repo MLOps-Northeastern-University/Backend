@@ -42,6 +42,10 @@ if settings.dev_tools:
     app.include_router(dev_tools.router)
 
 
+# /health is the one to call on Cloud Run: Google's front end answers /healthz itself, with a 404,
+# before the request reaches the container. /healthz stays for laptops and the tests, and for the
+# care portal's generated client, which names it.
+@app.get("/health", tags=["System"])
 @app.get("/healthz", tags=["System"])
 def health_check():
     """Answers 'is the API running?' for Cloud Run and for us."""

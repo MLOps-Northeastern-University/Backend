@@ -6,20 +6,28 @@ name: Deploy
 # only changes the image. Until the variables are set, the workflow is skipped, so it never fails
 # on a repo without GCP.
 
+# Runs on each push to main (a merged PR), and by hand from the Actions tab (workflow_dispatch), for
+# instance to deploy main again once a Cloud Run service or job it updates has been created.
 on:
   push:
     branches: [main]
   workflow_dispatch:
 
+# The workflow's GitHub token can only read the repository, which is all the checkout needs. id-token:
+# write lets the job ask GitHub for an OIDC token, which the sign-in step trades for Google credentials.
 permissions:
   contents: read
   id-token: write   # signs in to Google Cloud with Workload Identity Federation: no key in GitHub
 
+# One deploy at a time. A merge that lands while a deploy runs waits for it instead of cancelling it, so
+# a migration or a half-updated set of jobs is never cut off. GitHub keeps only the newest waiting run.
 concurrency:
   group: deploy-main
   cancel-in-progress: false
 
 env:
+  # The image goes to the ml repository in Artifact Registry, tagged with the commit it was built from, so
+  # each Cloud Run revision traces back to a commit and an older image can be redeployed to roll back.
   REGION: us-central1
   IMAGE: us-central1-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/ml/api:${{ github.sha }}
   # The MLModel commit whose code scoring runs (app/scoring/pipelines.py), baked into the image.
@@ -30,19 +38,31 @@ env:
 jobs:
   deploy:
     name: Build and deploy to Cloud Run
+    # GCP_PROJECT_ID is a repository variable (Settings, Secrets and variables, Actions). In a fork or a
+    # copy of the repository without it, the job is skipped rather than failed.
     if: ${{ vars.GCP_PROJECT_ID != '' }}
     runs-on: ubuntu-latest
     steps:
+      # The repository at the pushed commit: the Dockerfile and the code it copies into the image.
       - uses: actions/checkout@v4
 
+      # Workload Identity Federation: GitHub's OIDC token is exchanged for a short-lived token for the
+      # backend-deploy service account, so no key file is kept in GitHub. The github pool's backend provider
+      # trusts only this repository, and backend-deploy grants it roles/iam.workloadIdentityUser (MLModel's
+      # infra/ci_access.tf). Both values are repository variables; neither is a secret.
       - name: Sign in to Google Cloud
         uses: google-github-actions/auth@v3
         with:
           workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
           service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
 
+      # Installs the gcloud CLI, signed in with the credentials from the step above.
       - uses: google-github-actions/setup-gcloud@v3
 
+      # configure-docker lets docker push to Artifact Registry with gcloud's credentials. --platform
+      # linux/amd64 because that is what Cloud Run runs; it matters when the same build runs on an ARM laptop.
+      # MLMODEL_REF picks the MLModel code baked into the image. The push needs roles/artifactregistry.writer
+      # on the ml repository.
       - name: Build and push the image
         run: |
           gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet
@@ -51,15 +71,25 @@ jobs:
 
       # Before the API, so the new code never runs on the old tables.
       - name: Migrate the database
+        # Points the migrate job (alembic upgrade head) at the new image and runs it. --wait makes the step
+        # fail when the migration fails, which stops the deploy before the API changes. Updating and running
+        # a job needs roles/run.developer. The update also sets the account the job runs as (backend-scoring),
+        # so backend-deploy needs roles/iam.serviceAccountUser on that account too.
         run: |
           gcloud run jobs update migrate --image "$IMAGE" --region "$REGION"
           gcloud run jobs execute migrate --region "$REGION" --wait
 
       - name: Deploy the API
+        # Only the image changes; env vars, secrets and the account it runs as (backend-api) stay as Terraform
+        # set them. Cloud Run starts a new revision and moves traffic to it once it is ready. If it never
+        # becomes ready, the command fails and traffic stays on the old revision. This needs
+        # roles/run.developer and roles/iam.serviceAccountUser on backend-api.
         run: gcloud run services update api --image "$IMAGE" --region "$REGION"
 
       # The jobs run the same image: without this, scoring keeps the old code.
       - name: Deploy the jobs
+        # The four scheduled jobs in docs/DEPLOY.md. Nothing runs here: each job's next scheduled run uses
+        # the new image. They run as backend-scoring, so this needs the same roles as the migrate step.
         run: |
           for job in score-hours model-metrics check-drift end-and-purge; do
             gcloud run jobs update "$job" --image "$IMAGE" --region "$REGION"
@@ -67,24 +97,35 @@ jobs:
 
       - name: Check the API answers
         id: health
+        # Reads the service's URL and newest ready revision, then calls /health, retrying up to 5 times 3 s
+        # apart. /health only shows the process answers; it doesn't touch the database. Not /healthz:
+        # Google's front end answers that one itself (404) on Cloud Run. curl sends no identity token, so
+        # the service must allow public calls. The revision and the answer go to the step's outputs for
+        # the email, and the last line fails the job when /health didn't answer.
         run: |
           read -r url revision < <(gcloud run services describe api --region "$REGION" \
             --format 'value(status.url,status.latestReadyRevisionName)')
           echo "revision=$revision" >> "$GITHUB_OUTPUT"
-          if health=$(curl --fail --silent --show-error --retry 5 --retry-delay 3 "$url/healthz" 2>&1); then ok=1; else ok=0; fi
+          if health=$(curl --fail --silent --show-error --retry 5 --retry-delay 3 "$url/health" 2>&1); then ok=1; else ok=0; fi
           health=${health//$'\n'/ }
           echo "health=$health" >> "$GITHUB_OUTPUT"
-          echo "$url/healthz: $health"
+          echo "$url/health: $health"
           [ "$ok" = 1 ]
 
       # Same settings as MLModel's alerts.py, so one set of secrets serves both repos.
       - name: Email the result
+        # always(): the email also goes out when an earlier step failed, which is when it matters most.
+        # STATUS is the job's status so far (success, failure or cancelled); anything but success is mailed
+        # as "Deploy failed".
         if: always()
         env:
           STATUS: ${{ job.status }}
           REVISION: ${{ steps.health.outputs.revision }}
           HEALTH: ${{ steps.health.outputs.health }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          # The five repository secrets MLModel's alerts use too: a Gmail address and its app password, over
+          # SMTP with STARTTLS (port 587 unless SMTP_PORT says otherwise). Without ALERT_EMAIL or SMTP_HOST
+          # the email is skipped, and a send that fails is only a warning.
           ALERT_EMAIL: ${{ secrets.ALERT_EMAIL }}
           SMTP_HOST: ${{ secrets.SMTP_HOST }}
           SMTP_PORT: ${{ secrets.SMTP_PORT }}
@@ -105,7 +146,7 @@ jobs:
           msg.set_content(
               f"Image: {e['IMAGE']}\n"
               f"Revision: {e.get('REVISION') or '(none)'}\n"
-              f"/healthz: {e.get('HEALTH') or '(not reached)'}\n\n"
+              f"/health: {e.get('HEALTH') or '(not reached)'}\n\n"
               f"Run: {e['RUN_URL']}\n"
           )
           # A failed email is a warning, like alerts.py: it mustn't turn a good deploy red.
