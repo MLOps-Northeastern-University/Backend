@@ -102,6 +102,10 @@ def create_patient(
         affected_side=body.affected_side,
         dbs=body.dbs,
     )
+    # A doctor who registers the patient is their doctor in the app. A nurse is not, and an email is not a
+    # name to show a patient; the clinic's name, phone and hours come from the settings (care_team_for).
+    if staff.get("role") == "doctor" and staff.get("name"):
+        patient.enrollment.care_team = [{"doctor": staff["name"]}]
     record(db, staff, "patient.registered", patient_id=patient.id)
     db.commit()
     return CreatePatientResponse(
@@ -273,7 +277,8 @@ def update_patient(
         # Which fields, not their values: the audit log holds no personal details
         record(db, staff, "patient.updated", patient_id=patient.id, detail=", ".join(sorted(changes)))
     db.commit()
-    if "monitoring_days" in changes:
+    # The app shows the name, the phone number and the days left
+    if changes.keys() & {"monitoring_days", "full_name", "phone"}:
         notify(db, patient.id, "care_plan_changed")
     return patient_detail(db, patient)
 

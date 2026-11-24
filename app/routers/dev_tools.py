@@ -18,6 +18,7 @@ from pydantic import ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.push import notify
 from app.db import get_db
 from app.enrollment import create_patient_with_code
 from app.medicines import current_medicines, replace_prescription
@@ -179,6 +180,7 @@ async def set_care_team(request: Request, db: Session = Depends(get_db)):
         }
     ]
     db.commit()
+    notify(db, patient.id, "care_plan_changed")
     return back(patient.id, "Care team saved.")
 
 
@@ -203,6 +205,7 @@ async def add_appointment(request: Request, db: Session = Depends(get_db)):
         )
     )
     db.commit()
+    notify(db, patient.id, "care_plan_changed")
     return back(patient.id, "Appointment added.")
 
 
@@ -214,6 +217,7 @@ async def cancel_appointment(request: Request, db: Session = Depends(get_db)):
     if appointment is not None and appointment.patient_id == patient.id:
         appointment.status = "cancelled"
         db.commit()
+    notify(db, patient.id, "care_plan_changed")
     return back(patient.id, "Appointment cancelled.")
 
 
@@ -232,7 +236,8 @@ async def send_message(request: Request, db: Session = Depends(get_db)):
         {"open": "checkin"} if ask_checkin else None,
     )
     db.commit()
-    return back(patient.id, "Message sent. Tap Sync now on the phone.")
+    notify(db, patient.id, "new_message")
+    return back(patient.id, "Message sent. The phone is woken if it has a push token; else tap Sync now.")
 
 
 @router.post("/labs")
@@ -257,6 +262,7 @@ async def add_lab(request: Request, db: Session = Depends(get_db)):
         )
     )
     db.commit()
+    notify(db, patient.id, "lab_added")
     return back(patient.id, "Lab result added.")
 
 
@@ -284,6 +290,7 @@ async def change_prescription(request: Request, db: Session = Depends(get_db)):
         return back(patient.id, f"Not changed: {error}".splitlines()[0])
     team = patient.enrollment.care_team or [{}]
     replace_prescription(db, patient.id, medicines, prescribed_by=team[0].get("doctor") or "dev")
+    notify(db, patient.id, "care_plan_changed")
     return back(patient.id, "Prescription changed. Every medicine has a new id.")
 
 
@@ -329,6 +336,7 @@ async def answer_request(request: Request, db: Session = Depends(get_db)):
         row.note or ("See Care for the time and place." if new_status == "scheduled" else ""),
     )
     db.commit()
+    notify(db, patient.id, "new_message")
     return back(patient.id, f"Request {public_id('req', row.id)} answered.")
 
 
@@ -344,6 +352,7 @@ async def set_watch_settings(request: Request, db: Session = Depends(get_db)):
         "wrist": text(form, "wrist") or DEFAULT_WATCH_SETTINGS["wrist"],
     }
     db.commit()
+    notify(db, patient.id, "care_plan_changed")
     return back(patient.id, "Watch settings saved.")
 
 
@@ -507,7 +516,8 @@ def page(p: str | None = None, note: str | None = None, db: Session = Depends(ge
             for a in newest(db, Alert, sid, Alert.created_at)
         ]
         doses = [
-            [e(when(d.received_at)), e(medicine_names.get(d.medicine_id, d.medicine_id)), e(when(d.taken_at))]
+            [e(when(d.received_at)), e(medicine_names.get(d.medicine_id, d.medicine_id)),
+             e(when(d.taken_at) if d.status == "taken" else d.status)]
             for d in newest(db, DoseEvent, sid)
         ]
         predictions = [
@@ -645,7 +655,7 @@ def to_phone_forms(db: Session, patient: Patient) -> str:
 
     messages = db.scalars(select(Message).where(Message.patient_id == pid).order_by(Message.id.desc()).limit(5)).all()
     message_rows = "".join(
-        f"<li>{e(public_id('msg', m.id))} {e(when(m.created_at))} <b>{e(m.type)}</b>: {e(m.title)}</li>"
+        f"<li>{e(public_id('msg', m.id))} {e(when(m.created_at))} <b>{e(m.type)}</b>: {e(m.title or m.body)}</li>"
         for m in messages
     ) or '<li class="muted">None</li>'
 

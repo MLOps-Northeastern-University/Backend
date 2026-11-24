@@ -4,7 +4,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
-from app.routers import admin, assistant, patient_app, staff_care, staff_live, staff_portal, visits
+from app.routers import admin, assistant, patient_app, staff_appointments, staff_care, staff_live, staff_portal, visits
 
 log = logging.getLogger("uvicorn.error")
 
@@ -26,6 +26,7 @@ if settings.cors_origins:
 app.include_router(patient_app.router)
 app.include_router(staff_portal.router)
 app.include_router(staff_live.router)
+app.include_router(staff_appointments.router)
 app.include_router(staff_care.router)
 app.include_router(visits.router)
 app.include_router(assistant.router)

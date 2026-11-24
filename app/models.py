@@ -187,8 +187,9 @@ class Prescription(Base):
 
 
 class DoseEvent(Base):
-    """The patient took one dose of a medicine. Name and dose come from the
-    prescription row, so the patient only reports which medicine and when."""
+    """One dose the patient logged: taken, or skipped. Name and dose come from the
+    prescription row, so the patient only reports which medicine and when. A dose
+    the patient didn't log (missed) isn't here."""
 
     __tablename__ = "dose_events"
     __table_args__ = (UniqueConstraint("patient_id", "client_id"),)
@@ -199,7 +200,12 @@ class DoseEvent(Base):
     client_id: Mapped[str | None] = mapped_column(String(CLIENT_ID_LENGTH))
     medicine_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("prescriptions.id"), index=True)
 
-    taken_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    # "taken" or "skipped". Only taken doses reach the model, the timeline and adherence.
+    status: Mapped[str] = mapped_column(String(10), default="taken", server_default="taken")
+    # When the patient took it, as they said (they may log it later); empty when skipped
+    taken_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # When it was due, from the phone's schedule; empty for an extra dose
+    scheduled_for: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 
@@ -224,16 +230,21 @@ class Appointment(Base):
 
 
 class Message(Base):
-    """A note from the care team to the patient. The app sees the id as "msg_<n>"
-    and asks for the ones after the newest it has."""
+    """One message in the patient's thread: from the care team (a note, a nudge, an
+    update) or from the patient (a reply in the app). The app sees the id as
+    "msg_<n>" and asks for the ones after the newest it has."""
 
     __tablename__ = "messages"
 
     id: Mapped[int] = mapped_column(primary_key=True)
     patient_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("patients.id"), index=True)
 
-    # nudge, review, request_update, appointment, lab_result or checkin_request
+    # nudge, review, request_update, appointment, lab_result, checkin_request, or patient
     type: Mapped[str] = mapped_column(String(30))
+    # care_team or patient
+    sender: Mapped[str] = mapped_column(String(10), default="care_team", server_default="care_team")
+    # The app's id for a patient's message, so sending it again saves it once
+    client_id: Mapped[str | None] = mapped_column(String(128), index=True)
     title: Mapped[str] = mapped_column(String(200))
     body: Mapped[str] = mapped_column(String(2000))
     # None, or {"open": "checkin"} to make the app ask for a check-in

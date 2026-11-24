@@ -152,11 +152,27 @@ class ResponseSaved(BaseModel):
 
 
 class Dose(BaseModel):
-    """The patient took one dose. Which medicine, by its id from the care plan."""
+    """One dose the patient logged. Which medicine, by its id from the care plan.
+    Sent again with the same client_id, it replaces the first: a corrected time,
+    taken after all, or with status "undone", removed."""
 
     medicine_id: UUID
     client_id: ClientId | None = None
-    taken_at: datetime = Field(examples=[1760900000])
+    status: Literal["taken", "skipped", "undone"] = "taken"
+    # When they took it, as the patient says: they may log it later than they took it
+    taken_at: datetime | None = Field(default=None, examples=[1760900000])
+    # When it was due; empty for an extra dose
+    scheduled_for: datetime | None = None
+
+    @model_validator(mode="after")
+    def needs_what_it_says(self):
+        if self.status == "taken" and self.taken_at is None:
+            raise ValueError("A taken dose needs taken_at.")
+        if self.status == "undone" and not self.client_id:
+            raise ValueError("Undoing a dose needs the client_id it was sent with.")
+        if self.status != "taken":
+            self.taken_at = None
+        return self
 
 
 class DoseUpload(BaseModel):
@@ -171,7 +187,11 @@ class DosesSaved(BaseModel):
 
 class MessageOut(BaseModel):
     id: str = Field(examples=["msg_121"])
-    type: Literal["nudge", "review", "request_update", "appointment", "lab_result", "checkin_request"]
+    type: Literal["nudge", "review", "request_update", "appointment", "lab_result", "checkin_request", "patient"]
+    # Who wrote it: the care team, or the patient (their own replies, so the app shows the whole conversation)
+    sender: Literal["care_team", "patient"] = "care_team"
+    # The patient's messages only: the id the app sent it with
+    client_id: str | None = None
     created_at: datetime
     title: str
     body: str
@@ -181,6 +201,22 @@ class MessageOut(BaseModel):
 class MessageList(BaseModel):
     messages: list[MessageOut]
     has_more: bool
+
+
+class PatientMessageCreate(BaseModel):
+    """The patient writes to the care team from the app."""
+
+    model_config = {"extra": "forbid"}
+
+    client_id: ClientId
+    body: str = Field(min_length=1, max_length=1000, examples=["My hands shake more in the evening. Is that normal?"])
+
+    @field_validator("body")
+    @classmethod
+    def not_blank(cls, body: str) -> str:
+        if not body.strip():
+            raise ValueError("body can't be blank")
+        return body.strip()
 
 
 class LabOut(BaseModel):
@@ -361,13 +397,21 @@ class CreatePatientRequest(BaseModel):
 
 
 class PatientUpdate(BaseModel):
-    """What the care team can change after creating a patient: corrections to the name or phone,
-    the length of monitoring, and for Parkinson's the side it affects more and DBS. Fields left
-    out stay as they are."""
+    """What the care team can change after creating a patient, with the same rules as creating one:
+    corrections to the name or phone, the length of monitoring, and for Parkinson's the side it
+    affects more and DBS. Fields left out stay as they are. A field this doesn't know is an error,
+    not ignored, so a change the Backend can't make is never reported as saved."""
 
+    model_config = {"extra": "forbid"}
+
+    # Corrections. Left out to keep them; they can't be emptied (null is a 422), so None is only
+    # the "not sent" default.
     full_name: str = Field(default=None, min_length=1, max_length=200)
     phone: str = Field(default=None, min_length=7, max_length=30, pattern=r"^[0-9+\-() ]+$")
+    # How long monitoring lasts: not once it has ended (409), and not shorter than the days
+    # already monitored (422).
     monitoring_days: int = Field(default=None, ge=1, le=90)
+    # Parkinson's, often known only later: null clears them.
     affected_side: Side | None = None
     dbs: bool | None = None
 

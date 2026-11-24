@@ -21,6 +21,19 @@ class Settings(BaseSettings):
     # Only used by scripts/get_firebase_token.py for testing.
     firebase_web_api_key: str | None = None
 
+    # The clinic the app's Get help and Care tab show: its name, the number to call, and when
+    # someone answers. Set once for the deployment; a patient's own care team entry wins.
+    # In .env: CLINIC_NAME="MedNova Movement Disorders Clinic", CLINIC_PHONE="+1 617 555 0142",
+    # CLINIC_HOURS="Mon to Fri, 9 am to 5 pm"
+    clinic_name: str | None = None
+    clinic_phone: str | None = None
+    clinic_hours: str | None = None
+    # When appointments can be booked, in the clinic's time zone (staff_live.PATIENT_TIMEZONE): weekdays
+    # from opens to closes, in slots of this many minutes. The Appointments tab offers the free ones.
+    clinic_opens: str = "09:00"
+    clinic_closes: str = "17:00"
+    booking_slot_minutes: int = 30
+
     # How long the one-time code on the discharge sheet stays valid.
     code_valid_hours: int = 72
 

@@ -13,8 +13,9 @@ against this API without changes:
     GET  /v1/staff/patients/{id}/monitoring/days/{day}
     GET  /v1/staff/patients/{id}/monitoring/trend
 
-Until the phone has a chat box, what the patient "says" in the conversation is
-their requests (POST /v1/me/requests: appointment, call back).
+What the patient says in the conversation is their messages from the app
+(POST /v1/me/messages) and their call back requests. Appointment requests are
+the Appointments tab's (app/routers/staff_appointments.py), not the thread's.
 
 The portal draws tremor on the MDS-UPDRS 0 to 4 scale in 10-minute intervals,
 but today's model scores one OFF risk (0 to 1) per hour. Until a tremor model
@@ -229,6 +230,11 @@ def first_answer_after(db: Session, patient_id: UUID, moment: datetime) -> datet
 
 def staff_message_view(db: Session, message: MessageRow) -> Message:
     sent_at = as_utc(message.created_at)
+    if message.sender == "patient":
+        return Message(
+            id=f"msg_{message.id}", sender="patient", sender_name=patient_name(db.get(Patient, message.patient_id)),
+            kind="text", body=message.body, sent_at=sent_at, answered_at=None,
+        )
     if message.type == "checkin_request":
         return Message(
             id=f"msg_{message.id}", sender="staff", sender_name="Care team", kind="check_in_request",
@@ -256,17 +262,27 @@ def request_view(patient: Patient, request: PatientRequest) -> Message:
 
 def thread_of(db: Session, patient: Patient) -> list[Message]:
     staff = db.scalars(select(MessageRow).where(MessageRow.patient_id == patient.id)).all()
-    asked = db.scalars(select(PatientRequest).where(PatientRequest.patient_id == patient.id)).all()
+    # Call backs only: appointment requests have their own queue (staff_appointments)
+    asked = db.scalars(
+        select(PatientRequest).where(PatientRequest.patient_id == patient.id, PatientRequest.type == "call_back")
+    ).all()
     messages = [staff_message_view(db, m) for m in staff] + [request_view(patient, r) for r in asked]
     return sorted(messages, key=lambda m: m.sent_at)
 
 
 def unread_count(db: Session, patient_id: UUID) -> int:
+    """What the patient sent (messages and call back requests) since the care team last read the thread."""
     read_at = db.scalar(select(StaffThreadRead.read_at).where(StaffThreadRead.patient_id == patient_id))
-    query = select(func.count(PatientRequest.id)).where(PatientRequest.patient_id == patient_id)
+    requests = select(func.count(PatientRequest.id)).where(
+        PatientRequest.patient_id == patient_id, PatientRequest.type == "call_back"
+    )
+    messages = select(func.count(MessageRow.id)).where(
+        MessageRow.patient_id == patient_id, MessageRow.sender == "patient"
+    )
     if read_at is not None:
-        query = query.where(PatientRequest.created_at > read_at)
-    return db.scalar(query) or 0
+        requests = requests.where(PatientRequest.created_at > read_at)
+        messages = messages.where(MessageRow.created_at > read_at)
+    return (db.scalar(requests) or 0) + (db.scalar(messages) or 0)
 
 
 def can_message(patient: Patient) -> bool:
@@ -342,7 +358,8 @@ def dose_slots(db: Session, patient_id: UUID, day: date, tz: ZoneInfo, now: date
     ).all()
     taken = db.scalars(
         select(DoseRow).where(
-            DoseRow.patient_id == patient_id, DoseRow.taken_at >= start, DoseRow.taken_at < end
+            DoseRow.patient_id == patient_id, DoseRow.status == "taken",
+            DoseRow.taken_at >= start, DoseRow.taken_at < end,
         ).order_by(DoseRow.taken_at)
     ).all()
     unused = list(taken)
@@ -652,6 +669,7 @@ def response_points(db: Session, patient_id: UUID, name: str, start: datetime, e
         select(DoseRow).where(
             DoseRow.patient_id == patient_id,
             DoseRow.medicine_id.in_(medicine_ids),
+            DoseRow.status == "taken",
             DoseRow.taken_at >= start,
             DoseRow.taken_at < end,
         )

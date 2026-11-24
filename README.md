@@ -70,6 +70,20 @@ On a laptop, `python -m scripts.reset_db` (drop everything and recreate from the
 
 Open <http://127.0.0.1:8000/docs> to see and try every endpoint.
 
+`create_tables` makes the tables that are missing but doesn't change existing ones. A database made before these changes needs them added by hand (`docker compose exec db psql -U mednova -d mednova`), once:
+
+```sql
+-- The patient's more affected side and DBS (2026-11-18)
+ALTER TABLE patients ADD COLUMN IF NOT EXISTS affected_side VARCHAR(5), ADD COLUMN IF NOT EXISTS dbs BOOLEAN;
+-- Doses: skipped as well as taken, the time they were due, and no time for a skipped one (2026-11-20)
+ALTER TABLE dose_events ADD COLUMN IF NOT EXISTS status VARCHAR(10) NOT NULL DEFAULT 'taken',
+  ADD COLUMN IF NOT EXISTS scheduled_for TIMESTAMPTZ, ALTER COLUMN taken_at DROP NOT NULL;
+-- Messages: the patient can write back, and a message says who wrote it (2026-11-20)
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS sender VARCHAR(10) NOT NULL DEFAULT 'care_team',
+  ADD COLUMN IF NOT EXISTS client_id VARCHAR(128);
+CREATE INDEX IF NOT EXISTS ix_messages_client_id ON messages (client_id);
+```
+
 ## Running tests
 
 Tests use their own database, wiped before every test, so they never touch your local data. Firebase isn't called; each test sets who is signed in.
@@ -114,7 +128,7 @@ If another PostgreSQL already uses port 5432 on your laptop, map the container t
 - **From the phone:** the newest 20 readings, check-ins, alerts, doses, predictions, watch chunks, wrist hours, requests, profile changes, model statuses, and whether the patient stopped sharing.
 - **The model, every patient:** the newest night of model metrics.
 
-The phone picks up changes at its next sync: when the app opens, on **Sync now** on Today, and every hour. There are no pushes yet, so tap Sync now to see a change at once.
+The phone picks up changes at its next sync: when the app opens, on **Sync now** on Today, and every hour. With `PUSH_ENABLED=true` (and the Firebase key), a change also reaches the phone at once as a push; without it, tap Sync now.
 
 **What it looks like** (a Pixel 8 on USB, 2026-10-25):
 
@@ -176,11 +190,26 @@ The care portal (Careportal) reads the same API as the phone, so what the phone 
 | Endpoint | What the portal shows |
 |---|---|
 | `GET /v1/staff/inbox` | Every patient's conversation, newest first, with unread counts |
-| `GET`, `POST /v1/staff/patients/{id}/messages`, `POST .../messages/read` | The thread. A care team message reaches the phone as a message; a patient's call back request shows as theirs |
+| `GET`, `POST /v1/staff/patients/{id}/messages`, `POST .../messages/read` | The thread. A care team message reaches the phone as a message; the patient's messages and call back requests show as theirs |
 | `POST /v1/staff/patients/{id}/check-in-requests` | Asks for a check-in now. The phone opens the check-in; the next one answers it |
 | `GET /v1/staff/patients/{id}/monitoring/summary` | 14-day averages: OFF hours a day, dose adherence, wear time, and when the phone last synced |
 | `GET /v1/staff/patients/{id}/monitoring/days/{day}` | One day: the model's hourly tremor estimate (OFF risk x 4, so 2 is the OFF line), doses, and check-ins |
 | `GET /v1/staff/patients/{id}/monitoring/trend?days=28` | OFF hours, dose adherence, and wear time per day |
+
+- **Appointments** (`app/routers/staff_appointments.py`): the patient asks in the app, the care team books it, and the phone shows it on Care (care plan `appointments`) and the request as scheduled (`GET /v1/me/requests`). Appointment requests aren't in the Messages thread.
+
+| Endpoint | What it does |
+|---|---|
+| `GET /v1/staff/appointment-requests?status=open` | Every patient's appointment requests waiting for a booking, urgent first, then oldest |
+| `GET /v1/staff/patients/{id}/requests` | One patient's requests (appointments and call backs), open first |
+| `POST /v1/staff/patients/{id}/requests/{req}/answer` | `scheduled` with an `appointment` books it; `called_back` (call backs) or `closed`; an optional `note` for the patient |
+| `GET /v1/staff/appointments?start=&end=` | The clinic's schedule, two weeks from today by default; `include_cancelled` |
+| `GET`, `POST /v1/staff/patients/{id}/appointments` | One patient's appointments; book one without a request (a follow-up) |
+| `PATCH /v1/staff/patients/{id}/appointments/{apt}`, `POST .../cancel` | Move it or change how or where (a video needs its link); cancel it |
+| `GET /v1/staff/availability?day=&with_whom=&minutes=` | That day's slots in clinic hours (`CLINIC_OPENS` to `CLINIC_CLOSES`, weekdays), each free or taken and by whom |
+| `GET /v1/staff/doctors` | Who appointments can be with: the patients' doctors and everyone booked with |
+
+A doctor is never booked twice at once: a booking or a move that overlaps another confirmed appointment with the same person is refused with 409, naming the one in the way.
 
 - **CORS:** `CORS_ORIGINS` lists the pages that may call the API from a browser: none by default, the portal's dev server (`http://localhost:5173`) in `.env.example`.
 
@@ -295,12 +324,13 @@ Every request except `/healthz` sends `Authorization: Bearer <Firebase ID token>
 | `GET /v1/me/care-plan` | Patient app | The patient's conditions, condition packs, medicines, care team, appointments, and settings |
 | `POST /v1/me/recordings` | Patient app | Saves one watch movement task (accelerometer samples) |
 | `POST /v1/me/responses` | Patient app | Saves one condition's check-in answers, with the hour they describe (`period_start`) |
-| `POST /v1/me/doses` | Patient app | Saves when the patient took each medicine |
+| `POST /v1/me/doses` | Patient app | Saves each dose the patient logged: taken (at the time they say) or skipped. The same `client_id` again corrects it; `status: "undone"` removes it. Only taken doses reach the model, the timeline and adherence |
 | `POST /v1/me/readings` | Patient app | Saves health readings (steps, heart rate, sleep, glucose, blood pressure, weight, ...), up to 500 per call, and lists the ones it rejected |
 | `POST /v1/me/predictions` | Patient app | Saves results of the model on the phone, up to 500 per call |
 | `POST /v1/me/watch-chunks` | Patient app | Saves about ten minutes of continuous wrist movement (Parkinson's only), checked against its sha256, and updates the hours it covers |
 | `GET /v1/me/wrist-hours?since=` | Patient app | Finished hours of wrist movement with the model's 7 inputs: the last one, or up to 24 from `since` |
-| `GET /v1/me/messages?after=` | Patient app | Messages from the care team newer than the given id, 50 at a time |
+| `GET /v1/me/messages?after=` | Patient app | The patient's thread newer than the given id, 50 at a time: the care team's messages and the patient's own (`sender`) |
+| `POST /v1/me/messages` | Patient app | The patient writes to the care team (`client_id`, `body` up to 1000 characters); the same `client_id` again returns the first copy |
 | `GET /v1/me/labs` | Patient app | Lab results |
 | `GET /v1/me/labs/{id}/file` | Patient app | A lab report as a PDF |
 | `POST /v1/me/requests` | Patient app | Asks for an appointment, an urgent appointment, or a call back |
@@ -313,6 +343,7 @@ Every request except `/healthz` sends `Authorization: Bearer <Firebase ID token>
 | `POST /v1/staff/patients` | Careportal | Creates a patient and their one-time code |
 | `GET /v1/staff/patients` | Careportal | Lists patients, with search and status filter |
 | `GET /v1/staff/patients/{id}` | Careportal | Shows one patient, with their current medicines |
+| `PATCH /v1/staff/patients/{id}` | Careportal | Corrects the name or phone, changes the monitoring length (not once ended, not to before today), sets the more affected side and DBS. Only the fields sent change; an unknown field is a 422 |
 | `PUT /v1/staff/patients/{id}/prescription` | Careportal | Replaces the patient's medicines (old ones kept as history) |
 | `GET /v1/staff/patients` | Careportal | Also: each row's `age`, `sex` and `flag`, most urgent first, filtered with `flag_group` |
 | `POST /v1/staff/patients/search` | Careportal | The same list, with the search in the body so names stay out of URLs and logs |
@@ -381,6 +412,7 @@ Newest first. One row per merged PR.
 | Date | Who | What changed | PR |
 |---|---|---|---|
 | 2026-11-23 | Shaikh Basim | The deploy workflow on the Terraform setup: it signs in as `backend-deploy` through the repository's variables, builds the image with a pinned MLModel commit, then only swaps the image of the `api` service, the `migrate` job and the four scheduled jobs (their settings are Terraform in MLModel's `infra/`), and emails the result. `docs/DEPLOY.md` rewritten to match | (this PR) |
+| 2026-11-23 | Sam Selvaraj | Appointments for Careportal's Appointments tab: the requests queue, booking with a day's free slots and no double booking, moving and cancelling, the list of doctors. Messages both ways (`POST /v1/me/messages`); doses taken or skipped, correctable, only taken ones counted; the clinic's name, phone and hours and the registering doctor in the care plan; PATCH also corrects the name, phone and monitoring days. `dev` merged in: Tejaswini's pushes, PATCH and care routes kept, with migration `eea5896e7642` for the new columns | (this PR) |
 | 2026-11-21 | (fill in) | Every endpoint Careportal proposed: patient list flags, urgency sort and POST search; one PATCH for corrections, monitoring days, side and DBS; care plan; end monitoring; dose response; visits and notes; the admin area (staff, audit log, phone model rollout and rollback, clinic settings); an assistant stub. Staff versions of the /dev forms (care team, appointments, labs, request answers). Pushes for every change the app listens for. Nightly end of monitoring windows and deletion of monitoring data. `staff` table and audit log on every staff action. Alembic migrations, a Cloud Run deploy workflow and docs/DEPLOY.md | — |
 | 2026-11-21 | Shaikh Basim | The deploy target recorded as decided (`ARCHITECTURE.md` §6): Cloud Run, with the API as a service and the scoring as jobs from the same image, set up as Terraform in MLModel's `infra/` | (this PR) |
 | 2026-11-18 | Sam Selvaraj | Scoring with the released model on the server (`app/scoring/`): any model family, its inputs built with the MLModel pipelines' own code, each ended hour scored once per version and used by the portal's OFF hours; the nightly prediction-drift check and its retrain report; the patient's affected side and DBS (`PATCH /v1/staff/patients/{id}`); one CORS setting, empty by default | (this PR) |
@@ -408,5 +440,3 @@ Newest first. One row per merged PR.
 | 2026-10-12 | Sam Selvaraj | Added `dev` branch flow: PRs go to `dev`, release PRs move `dev` into `main` | — |
 | 2026-10-12 | Sam Selvaraj | Added CI checks (secret scan, data file guard, Markdown lint), .gitignore, PR template and Dependabot | — |
 | 2026-10-12 | Sam Selvaraj | Added README and ARCHITECTURE.md | — |
-
-
