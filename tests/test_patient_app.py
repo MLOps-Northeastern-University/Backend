@@ -737,6 +737,102 @@ def test_same_dose_sent_twice_is_stored_once(client, db, sign_in, patient_user):
     assert db.scalar(select(func.count(DoseEvent.id))) == 1
 
 
+
+# ---- Logged doses: corrections, skipped, undone ------------------------------------------------
+
+def dose_id(medicine):
+    return f"dose:1:{medicine.id}:2026-10-19:08:00"
+
+
+def test_a_dose_sent_again_with_a_new_time_corrects_it(client, db, sign_in, patient_user):
+    """The patient tapped Taken at 9:30, then said they took it at 8:00: the model must see 8:00."""
+    patient = enrolled(client, db, sign_in, patient_user)
+    medicine = add_medicine(db, patient)
+    first = {"medicine_id": str(medicine.id), "client_id": dose_id(medicine), "taken_at": "2026-10-19T09:30:00Z"}
+    fixed = {**first, "taken_at": "2026-10-19T08:00:00Z", "scheduled_for": "2026-10-19T08:00:00Z"}
+
+    client.post("/v1/me/doses", json={"doses": [first]})
+    response = client.post("/v1/me/doses", json={"doses": [fixed]})
+
+    assert response.status_code == 201
+    dose = db.scalars(select(DoseEvent)).one()
+    db.refresh(dose)
+    assert dose.taken_at.astimezone(UTC) == datetime(2026, 10, 19, 8, 0, tzinfo=UTC)
+    assert dose.scheduled_for.astimezone(UTC) == datetime(2026, 10, 19, 8, 0, tzinfo=UTC)
+
+
+def test_undone_removes_the_dose(client, db, sign_in, patient_user):
+    patient = enrolled(client, db, sign_in, patient_user)
+    medicine = add_medicine(db, patient)
+    taken = {"medicine_id": str(medicine.id), "client_id": dose_id(medicine), "taken_at": "2026-10-19T08:00:00Z"}
+
+    client.post("/v1/me/doses", json={"doses": [taken]})
+    response = client.post("/v1/me/doses", json={"doses": [{**taken, "status": "undone"}]})
+
+    assert response.status_code == 201
+    assert db.scalar(select(func.count(DoseEvent.id))) == 0
+
+
+def test_a_skipped_dose_is_kept_without_a_time_and_can_be_taken_after_all(client, db, sign_in, patient_user):
+    patient = enrolled(client, db, sign_in, patient_user)
+    medicine = add_medicine(db, patient)
+    skipped = {"medicine_id": str(medicine.id), "client_id": dose_id(medicine), "status": "skipped",
+               "taken_at": "2026-10-19T08:00:00Z"}   # ignored: a skipped dose has no time taken
+
+    client.post("/v1/me/doses", json={"doses": [skipped]})
+    dose = db.scalars(select(DoseEvent)).one()
+    assert (dose.status, dose.taken_at) == ("skipped", None)
+
+    client.post("/v1/me/doses", json={"doses": [{**skipped, "status": "taken", "taken_at": "2026-10-19T08:40:00Z"}]})
+    db.refresh(dose)
+    assert dose.status == "taken"
+    assert db.scalar(select(func.count(DoseEvent.id))) == 1
+
+
+def test_in_one_batch_the_last_word_wins(client, db, sign_in, patient_user):
+    patient = enrolled(client, db, sign_in, patient_user)
+    medicine = add_medicine(db, patient)
+    taken = {"medicine_id": str(medicine.id), "client_id": dose_id(medicine), "taken_at": "2026-10-19T08:00:00Z"}
+
+    client.post("/v1/me/doses", json={"doses": [taken, {**taken, "status": "undone"}, {**taken, "taken_at": "2026-10-19T08:20:00Z"}]})
+
+    dose = db.scalars(select(DoseEvent)).one()
+    assert dose.taken_at.astimezone(UTC) == datetime(2026, 10, 19, 8, 20, tzinfo=UTC)
+
+
+@pytest.mark.parametrize("dose", [
+    {"status": "taken"},                       # taken, but when?
+    {"status": "undone", "client_id": None},   # undo which dose?
+    {"status": "lost", "taken_at": "2026-10-19T08:00:00Z"},
+])
+def test_a_dose_must_say_what_it_needs(client, db, sign_in, patient_user, dose):
+    patient = enrolled(client, db, sign_in, patient_user)
+    medicine = add_medicine(db, patient)
+
+    response = client.post("/v1/me/doses", json={"doses": [{"medicine_id": str(medicine.id), **dose}]})
+
+    assert response.status_code == 422
+
+
+def test_a_skipped_dose_is_never_counted_as_taken(client, db, sign_in, patient_user):
+    """The portal's day (and so its adherence) and the model's inputs read taken doses only."""
+    from zoneinfo import ZoneInfo
+
+    from app.routers.staff_live import dose_slots
+    patient = enrolled(client, db, sign_in, patient_user)
+    medicine = add_medicine(db, patient)
+    medicine.started_at = datetime(2026, 10, 1, tzinfo=UTC)
+    db.commit()
+    client.post("/v1/me/doses", json={"doses": [
+        {"medicine_id": str(medicine.id), "client_id": dose_id(medicine), "status": "skipped"},
+        {"medicine_id": str(medicine.id), "client_id": "dose:1:evening", "taken_at": "2026-10-19T20:05:00Z"},
+    ]})
+
+    slots = dose_slots(db, patient.id, date(2026, 10, 19), ZoneInfo("UTC"), datetime(2026, 10, 20, tzinfo=UTC))
+
+    assert [(s.scheduled_for, s.taken_at is not None) for s in slots] == [("08:00", False), ("20:00", True)]
+
+
 # ---------- Readings and predictions ----------
 
 READINGS = [

@@ -36,6 +36,10 @@ AuditAction = Literal[
     "visit.signed",
     "visit.discarded",
     "assistant.asked",
+    "request.answered",
+    # For Careportal's proposed alerts and new enrollment code (its openapi/PROPOSED.md)
+    "alert.reviewed",
+    "enrollment.code_reissued",
 ]
 
 

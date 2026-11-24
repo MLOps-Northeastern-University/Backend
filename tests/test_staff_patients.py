@@ -213,9 +213,9 @@ def test_care_team_and_appointments_reach_the_phone(client, pushes):
 
     plan = client.get("/v1/me/care-plan", headers=PHONE).json()
     assert plan["care_team"][0]["doctor"] == "Dr Rivera"
-    assert plan["appointments"][0]["id"] == booked.json()["id"]
+    assert plan["appointments"][0]["id"] == booked.json()["appointment_id"]
 
-    cancelled = client.post(f"/v1/staff/patients/{patient_id}/appointments/{booked.json()['id']}/cancel", headers=NURSE)
+    cancelled = client.post(f"/v1/staff/patients/{patient_id}/appointments/{booked.json()['appointment_id']}/cancel", headers=NURSE)
     assert cancelled.json()["status"] == "cancelled"
     assert [t for _, t in pushes] == ["care_plan_changed"] * 3
 
@@ -251,18 +251,18 @@ def test_answering_a_request_books_it_and_tells_the_patient(client, pushes):
     patient_id = enrolled_patient(client)
     client.post("/v1/me/requests", json={"client_id": "r1", "type": "appointment", "reason": "Stiff mornings"}, headers=PHONE)
 
-    requests = client.get(f"/v1/staff/patients/{patient_id}/requests", headers=NURSE).json()
+    requests = client.get(f"/v1/staff/patients/{patient_id}/requests", headers=NURSE).json()["requests"]
     assert requests[0]["status"] == "open" and requests[0]["reason"] == "Stiff mornings"
 
     start = (datetime.now(UTC) + timedelta(days=2)).replace(microsecond=0)
     answered = client.post(
-        f"/v1/staff/patients/{patient_id}/requests/{requests[0]['id']}/answer",
+        f"/v1/staff/patients/{patient_id}/requests/{requests[0]['request_id']}/answer",
         json={"status": "scheduled", "note": "See you Tuesday", "appointment": {"start": start.isoformat(), "location": "Room 4"}},
         headers=NURSE,
     )
 
     assert answered.status_code == 200
-    assert answered.json()["appointment_id"] is not None
+    assert answered.json()["appointment"]["appointment_id"] is not None
     on_phone = client.get("/v1/me/requests", headers=PHONE).json()["requests"][0]
     assert on_phone["status"] == "scheduled"
     assert pushes[-1][1] == "new_message"

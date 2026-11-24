@@ -84,6 +84,56 @@ def test_staff_message_reaches_the_phone_and_the_patients_request_reaches_the_in
     assert client.get("/v1/staff/inbox", headers=STAFF).json()["conversations"][0]["unread_count"] == 0
 
 
+def test_care_plan_has_the_clinic_and_the_doctor_who_registered_the_patient(client, monkeypatch):
+    monkeypatch.setattr(settings, "clinic_name", "MedNova Movement Disorders Clinic")
+    monkeypatch.setattr(settings, "clinic_phone", "+1 617 555 0142")
+    monkeypatch.setattr(settings, "clinic_hours", "Mon to Fri, 9 am to 5 pm")
+    enrolled_patient(client)   # registered by Dr Rivera
+    team = client.get("/v1/me/care-plan", headers=PHONE).json()["care_team"]
+    assert team == [{"doctor": "Dr Rivera", "hospital": "MedNova Movement Disorders Clinic",
+                     "clinic_phone": "+1 617 555 0142", "hours": "Mon to Fri, 9 am to 5 pm"}]
+
+
+def test_a_nurse_who_registers_is_not_the_doctor_and_no_clinic_means_no_care_team(client):
+    created = client.post("/v1/staff/patients", json=NEW_PATIENT, headers=NURSE).json()
+    client.post("/v1/enroll", json={"code": created["one_time_code"]}, headers=PHONE)
+    assert client.get("/v1/me/care-plan", headers=PHONE).json()["care_team"] == []
+
+
+def test_patient_and_care_team_chat_both_ways(client):
+    patient_id = enrolled_patient(client)
+    client.post(f"/v1/staff/patients/{patient_id}/messages", json={"body": "How are the mornings?"}, headers=STAFF)
+
+    # The patient answers from the app; sending it again (a retry) saves it once
+    reply = {"client_id": "m-1", "body": "  Stiff until my 8 am dose kicks in.  "}
+    first = client.post("/v1/me/messages", json=reply, headers=PHONE)
+    assert first.status_code == 201
+    assert first.json()["sender"] == "patient" and first.json()["type"] == "patient"
+    assert first.json()["body"] == "Stiff until my 8 am dose kicks in." and first.json()["client_id"] == "m-1"
+    again = client.post("/v1/me/messages", json=reply, headers=PHONE)
+    assert again.status_code == 200 and again.json()["id"] == first.json()["id"]
+
+    # The phone sees the whole conversation, each side marked
+    on_phone = client.get("/v1/me/messages", headers=PHONE).json()["messages"]
+    assert [(m["sender"], m["body"]) for m in on_phone] == [
+        ("care_team", "How are the mornings?"), ("patient", "Stiff until my 8 am dose kicks in.")]
+
+    # The care team sees it as the patient's, unread until they open the thread
+    thread = client.get(f"/v1/staff/patients/{patient_id}/messages", headers=STAFF).json()["messages"]
+    assert [(m["sender"], m["sender_name"], m["kind"]) for m in thread][-1] == ("patient", "Maria Alvarez", "text")
+    inbox = client.get("/v1/staff/inbox", headers=STAFF).json()["conversations"]
+    assert inbox[0]["unread_count"] == 1 and inbox[0]["last_message"]["body"] == "Stiff until my 8 am dose kicks in."
+    client.post(f"/v1/staff/patients/{patient_id}/messages/read", headers=STAFF)
+    assert client.get("/v1/staff/inbox", headers=STAFF).json()["conversations"][0]["unread_count"] == 0
+
+
+@pytest.mark.parametrize("body", [{"client_id": "m-1", "body": "   "}, {"client_id": "m-1", "body": "x" * 1001},
+                                  {"client_id": "m-1", "body": "hi", "title": "extra"}, {"body": "no id"}])
+def test_patient_message_must_be_a_real_message(client, body):
+    enrolled_patient(client)
+    assert client.post("/v1/me/messages", json=body, headers=PHONE).status_code == 422
+
+
 def test_check_in_request_is_answered_by_the_next_check_in(client):
     patient_id = enrolled_patient(client)
 
@@ -134,7 +184,8 @@ def test_monitoring_shows_what_the_phone_sent(client):
          "made_at": now.isoformat(), "hour_start": hour.isoformat(), "output": [0.9]},
     ]})
     client.post("/v1/me/doses", headers=PHONE, json={"doses": [
-        {"medicine_id": medicine_id, "client_id": "d1", "taken_at": now.isoformat()},
+        # In the scored hour, so the day looked up below has it even just after midnight
+        {"medicine_id": medicine_id, "client_id": "d1", "taken_at": (hour + timedelta(minutes=30)).isoformat()},
     ]})
 
     summary = client.get(f"/v1/staff/patients/{patient_id}/monitoring/summary", headers=STAFF).json()

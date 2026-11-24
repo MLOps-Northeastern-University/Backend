@@ -41,6 +41,7 @@ from app.patient_data import (
     end_monitoring,
     lab_view,
     message_view,
+    care_team_for,
     parse_public_id,
     request_view,
     stored_client_ids,
@@ -53,6 +54,8 @@ from app.schemas import (
     EnrollResponse,
     LabList,
     MessageList,
+    MessageOut,
+    PatientMessageCreate,
     PhoneModelList,
     ModelStatusUpload,
     PredictionUpload,
@@ -180,7 +183,7 @@ def get_care_plan(
         monitoring_days=enrollment.monitoring_days,
         enrolled_at=enrollment.enrolled_at,
         packs=[load_pack(condition) for condition in patient.conditions],
-        care_team=enrollment.care_team or [],
+        care_team=care_team_for(enrollment),
         prescriptions=prescribed_medicines(db, patient.id),
         appointments=appointments_for(db, patient.id),
         settings=care_plan_settings(enrollment),
@@ -323,8 +326,9 @@ def upload_doses(
     enrollment: Enrollment = Depends(current_enrollment),
     db: Session = Depends(get_db),
 ):
-    """Save when the patient took their medicines. The name and dose come from
-    the prescription, so the phone sends only which medicine and when."""
+    """Save the doses the patient logged: taken (and when), or skipped. The name and
+    dose come from the prescription, so the phone sends only which medicine and when.
+    The same client_id again corrects the dose, or with status "undone" removes it."""
     sent_ids = {dose.medicine_id for dose in body.doses}
 
     # Which of these medicines were prescribed to this patient (now or earlier)
@@ -341,21 +345,35 @@ def upload_doses(
             status.HTTP_422_UNPROCESSABLE_CONTENT, "One or more medicines aren't on this patient's prescription."
         )
 
-    # Doses sent before count as saved, but are stored only once
-    seen = stored_client_ids(db, DoseEvent, enrollment.patient_id, (dose.client_id for dose in body.doses))
-    for dose in body.doses:
-        if dose.client_id and dose.client_id in seen:
-            continue
-        if dose.client_id:
-            seen.add(dose.client_id)
-        db.add(
-            DoseEvent(
-                patient_id=enrollment.patient_id,
-                client_id=dose.client_id,
-                medicine_id=dose.medicine_id,
-                taken_at=dose.taken_at,
-            )
+    # A dose is stored once per client_id: sent again, it replaces what was stored (a corrected
+    # time, skipped then taken), and "undone" removes it. In order, so the last word wins.
+    ids = {dose.client_id for dose in body.doses if dose.client_id}
+    stored = {
+        row.client_id: row
+        for row in db.scalars(
+            select(DoseEvent).where(DoseEvent.patient_id == enrollment.patient_id, DoseEvent.client_id.in_(ids))
         )
+    } if ids else {}
+    for dose in body.doses:
+        row = stored.get(dose.client_id) if dose.client_id else None
+        if dose.status == "undone":
+            if row is not None:
+                if row in db.new:
+                    db.expunge(row)   # added earlier in this batch, not written yet
+                else:
+                    db.delete(row)
+                del stored[dose.client_id]
+            continue
+        if row is None:
+            row = DoseEvent(patient_id=enrollment.patient_id, client_id=dose.client_id)
+            db.add(row)
+            if dose.client_id:
+                stored[dose.client_id] = row
+        row.medicine_id = dose.medicine_id
+        row.status = dose.status
+        row.taken_at = dose.taken_at
+        row.scheduled_for = dose.scheduled_for
+        row.received_at = utc_now()
     db.commit()
     return DosesSaved(saved=len(body.doses))
 
@@ -371,9 +389,10 @@ def get_messages(
     enrollment: Enrollment = Depends(current_enrollment),
     db: Session = Depends(get_db),
 ):
-    """Messages from the care team, oldest first, at most 50 at a time. With
-    after, only the newer ones, and has_more says whether to ask again.
-    Without it, the newest 50."""
+    """The patient's thread, oldest first, at most 50 at a time: the care team's
+    messages and the patient's own (sender tells them apart). With after, only
+    the newer ones, and has_more says whether to ask again. Without it, the
+    newest 50."""
     after_number = parse_public_id("msg", after)
     query = select(Message).where(Message.patient_id == enrollment.patient_id)
 
@@ -388,6 +407,45 @@ def get_messages(
         messages=[message_view(m) for m in rows[:MESSAGES_PER_CALL]],
         has_more=len(rows) > MESSAGES_PER_CALL,
     )
+
+
+@router.post(
+    "/me/messages",
+    status_code=status.HTTP_201_CREATED,
+    response_model=MessageOut,
+    responses={**PATIENT_ERRORS, 200: {"model": MessageOut, "description": "Sent before: the first copy"}},
+)
+def send_patient_message(
+    body: PatientMessageCreate,
+    response: Response,
+    enrollment: Enrollment = Depends(current_enrollment),
+    db: Session = Depends(get_db),
+):
+    """The patient writes to the care team. It shows in the care portal's thread
+    as unread, and comes back in GET /v1/me/messages with sender "patient". The
+    same client_id sent again returns the first copy with 200."""
+    earlier = db.scalar(
+        select(Message).where(
+            Message.patient_id == enrollment.patient_id,
+            Message.sender == "patient",
+            Message.client_id == body.client_id,
+        )
+    )
+    if earlier is None:
+        earlier = Message(
+            patient_id=enrollment.patient_id,
+            type="patient",
+            sender="patient",
+            client_id=body.client_id,
+            title="",
+            body=body.body,
+            action=None,
+        )
+        db.add(earlier)
+        db.commit()
+    else:
+        response.status_code = status.HTTP_200_OK
+    return message_view(earlier)
 
 
 
