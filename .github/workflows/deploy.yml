@@ -1,8 +1,10 @@
 name: Deploy
 
-# Every merge to main: build the image, run the database migrations, then deploy the API and its
-# jobs to Cloud Run. Setup, the repository variables it needs, and the job schedules: docs/DEPLOY.md.
-# Until the variables are set, the workflow is skipped, so it never fails on a repo without GCP.
+# Every merge to main: build the image, run the database migrations, then point the API and its
+# jobs at the new image, check the API answers and email the result. The service, the jobs and
+# their settings (accounts, env vars, secrets, memory) are Terraform in MLModel's infra/; this
+# only changes the image. Until the variables are set, the workflow is skipped, so it never fails
+# on a repo without GCP.
 
 on:
   push:
@@ -18,14 +20,12 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  PROJECT: ${{ vars.GCP_PROJECT_ID }}
-  REGION: ${{ vars.GCP_REGION }}
-  IMAGE: ${{ vars.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ vars.ARTIFACT_REPO }}/mednova-api:${{ github.sha }}
-  SQL: ${{ vars.CLOUD_SQL_INSTANCE }}
-  RUNTIME_SA: ${{ vars.GCP_RUNTIME_SERVICE_ACCOUNT }}
-  # Settings every container gets. Secrets come from Secret Manager, never from here.
-  ENV_VARS: PUSH_ENABLED=true,STAFF_DIRECTORY=firebase,DEV_AUTH=false,DEV_TOOLS=false,MODEL_REGISTRY=gs://team17-mlops-neu-models,DRIFT_REPORTS=gs://team17-mlops-neu-training-data/drift
-  SECRETS: DATABASE_URL=database-url:latest,SECRET_KEY=secret-key:latest,FIREBASE_WEB_API_KEY=firebase-web-api-key:latest
+  REGION: us-central1
+  IMAGE: us-central1-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/ml/api:${{ github.sha }}
+  # The MLModel commit whose code scoring runs (app/scoring/pipelines.py), baked into the image.
+  # Pinned, so an MLModel change reaches the server only through a commit here. Never main: the
+  # Dockerfile's default, which still has the old code.
+  MLMODEL_REF: 6b4c77d4f7a4307a911cddfad2a32bf672a7af66
 
 jobs:
   deploy:
@@ -36,52 +36,86 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Sign in to Google Cloud
-        uses: google-github-actions/auth@v2
+        uses: google-github-actions/auth@v3
         with:
-          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
-          service_account: ${{ vars.GCP_DEPLOY_SERVICE_ACCOUNT }}
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
 
-      - uses: google-github-actions/setup-gcloud@v2
+      - uses: google-github-actions/setup-gcloud@v3
 
       - name: Build and push the image
         run: |
           gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet
-          docker build -t "$IMAGE" .
+          docker build --platform linux/amd64 --build-arg MLMODEL_REF="$MLMODEL_REF" -t "$IMAGE" .
           docker push "$IMAGE"
 
+      # Before the API, so the new code never runs on the old tables.
       - name: Migrate the database
         run: |
-          gcloud run jobs deploy mednova-migrate --image "$IMAGE" --region "$REGION" \
-            --service-account "$RUNTIME_SA" --set-cloudsql-instances "$SQL" \
-            --set-env-vars "$ENV_VARS" --set-secrets "$SECRETS" \
-            --command alembic --args upgrade,head --max-retries 0
-          gcloud run jobs execute mednova-migrate --region "$REGION" --wait
+          gcloud run jobs update migrate --image "$IMAGE" --region "$REGION"
+          gcloud run jobs execute migrate --region "$REGION" --wait
 
       - name: Deploy the API
-        run: |
-          gcloud run deploy mednova-api --image "$IMAGE" --region "$REGION" \
-            --service-account "$RUNTIME_SA" --set-cloudsql-instances "$SQL" \
-            --set-env-vars "$ENV_VARS" --set-secrets "$SECRETS" \
-            --allow-unauthenticated --port 8080
-          # CORS_ORIGINS is a JSON list, whose commas would split --set-env-vars: "^@^" makes @ the separator
-          gcloud run services update mednova-api --region "$REGION" \
-            --update-env-vars "^@^CORS_ORIGINS=${{ vars.CORS_ORIGINS }}"
+        run: gcloud run services update api --image "$IMAGE" --region "$REGION"
 
+      # The jobs run the same image: without this, scoring keeps the old code.
       - name: Deploy the jobs
         run: |
-          deploy_job() {
-            gcloud run jobs deploy "$1" --image "$IMAGE" --region "$REGION" \
-              --service-account "$RUNTIME_SA" --set-cloudsql-instances "$SQL" \
-              --set-env-vars "$ENV_VARS" --set-secrets "$SECRETS" \
-              --memory "$2" --task-timeout "$3" --max-retries 1 \
-              --command python --args "-m,scripts.$4"
-          }
-          deploy_job mednova-score-hours 4Gi 30m score_hours
-          deploy_job mednova-check-drift 2Gi 30m check_drift
-          deploy_job mednova-model-metrics 2Gi 30m compute_model_metrics
-          deploy_job mednova-end-and-purge 1Gi 15m end_and_purge
+          for job in score-hours model-metrics check-drift end-and-purge; do
+            gcloud run jobs update "$job" --image "$IMAGE" --region "$REGION"
+          done
 
       - name: Check the API answers
+        id: health
         run: |
-          url=$(gcloud run services describe mednova-api --region "$REGION" --format 'value(status.url)')
-          curl --fail --silent --show-error --retry 5 --retry-delay 3 "$url/healthz"
+          read -r url revision < <(gcloud run services describe api --region "$REGION" \
+            --format 'value(status.url,status.latestReadyRevisionName)')
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+          if health=$(curl --fail --silent --show-error --retry 5 --retry-delay 3 "$url/healthz" 2>&1); then ok=1; else ok=0; fi
+          health=${health//$'\n'/ }
+          echo "health=$health" >> "$GITHUB_OUTPUT"
+          echo "$url/healthz: $health"
+          [ "$ok" = 1 ]
+
+      # Same settings as MLModel's alerts.py, so one set of secrets serves both repos.
+      - name: Email the result
+        if: always()
+        env:
+          STATUS: ${{ job.status }}
+          REVISION: ${{ steps.health.outputs.revision }}
+          HEALTH: ${{ steps.health.outputs.health }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          ALERT_EMAIL: ${{ secrets.ALERT_EMAIL }}
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+        run: |
+          python3 - <<'EOF'
+          import os, smtplib
+          from email.message import EmailMessage
+
+          e = os.environ
+          if not (e.get("ALERT_EMAIL") and e.get("SMTP_HOST")):
+              print("Email skipped: ALERT_EMAIL or SMTP_HOST not set")
+              raise SystemExit(0)
+          msg = EmailMessage()
+          msg["Subject"] = "[MedNOVA backend] " + ("Deployed" if e["STATUS"] == "success" else "Deploy failed")
+          msg["To"], msg["From"] = e["ALERT_EMAIL"], e.get("SMTP_USER") or e["ALERT_EMAIL"]
+          msg.set_content(
+              f"Image: {e['IMAGE']}\n"
+              f"Revision: {e.get('REVISION') or '(none)'}\n"
+              f"/healthz: {e.get('HEALTH') or '(not reached)'}\n\n"
+              f"Run: {e['RUN_URL']}\n"
+          )
+          # A failed email is a warning, like alerts.py: it mustn't turn a good deploy red.
+          try:
+              with smtplib.SMTP(e["SMTP_HOST"], int(e.get("SMTP_PORT") or 587), timeout=30) as smtp:
+                  smtp.starttls()
+                  if e.get("SMTP_USER"):
+                      smtp.login(e["SMTP_USER"], e.get("SMTP_PASSWORD", ""))
+                  smtp.send_message(msg)
+              print("Email sent to", e["ALERT_EMAIL"])
+          except (smtplib.SMTPException, OSError) as exc:
+              print(f"::warning::Email failed: {exc}")
+          EOF
