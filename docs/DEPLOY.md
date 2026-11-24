@@ -1,113 +1,78 @@
 # Deploying the Backend to Cloud Run
 
-[.github/workflows/deploy.yml](../.github/workflows/deploy.yml) deploys every merge to `main`: it builds the image, runs the database migrations as a Cloud Run job, deploys the API, updates the four scheduled jobs, and checks `/healthz`. It is skipped until the repository variables below exist, so it doesn't fail before the Google Cloud project is ready.
+[.github/workflows/deploy.yml](../.github/workflows/deploy.yml) deploys every merge to `main`: it builds the image, runs the database migrations as a Cloud Run job, points the API and the four scheduled jobs at the new image, checks `/healthz`, and emails the team the result. It is skipped until the repository variables below exist, so it doesn't fail before the Google Cloud project is ready.
 
-Everything below is done once, by someone with Owner on the project. Replace the values in `<...>`.
+The workflow only changes the image. The service, the jobs, their settings (accounts, env vars, secrets, memory), the schedules and who may call the API are Terraform in MLModel's [infra/](https://github.com/MLOps-Northeastern-University/MLModel/tree/dev/infra), next to the hosted MLflow, in project `team17-mlops-neu`, region `us-central1`. Nothing in Google Cloud is set up by hand.
+
+**Status (2026-11-23):** the database, the secrets, the accounts and GitHub's sign-in are applied. The service, the jobs and the schedules come next; until they exist, a merge to `main` fails at the migrate step.
 
 ## 1. What runs where
 
-| Name | Kind | Runs | Command |
-|---|---|---|---|
-| `mednova-api` | Cloud Run service | always (scales to zero) | `uvicorn app.main:app` |
-| `mednova-migrate` | Cloud Run job | before each deploy | `alembic upgrade head` |
-| `mednova-score-hours` | Cloud Run job | hourly, at :20 | `python -m scripts.score_hours` |
-| `mednova-model-metrics` | Cloud Run job | nightly, 02:00 UTC | `python -m scripts.compute_model_metrics` |
-| `mednova-check-drift` | Cloud Run job | nightly, 02:30 UTC | `python -m scripts.check_drift` |
-| `mednova-end-and-purge` | Cloud Run job | nightly, 03:00 UTC | `python -m scripts.end_and_purge` |
+| Name | Kind | Runs as | Runs | Command |
+|---|---|---|---|---|
+| `api` | Cloud Run service | `backend-api` | always (scales to zero) | `uvicorn app.main:app` |
+| `migrate` | Cloud Run job | `backend-scoring` | before each deploy | `alembic upgrade head` |
+| `score-hours` | Cloud Run job | `backend-scoring` | hourly, at :20 | `python -m scripts.score_hours` |
+| `model-metrics` | Cloud Run job | `backend-scoring` | nightly, 02:00 UTC | `python -m scripts.compute_model_metrics` |
+| `check-drift` | Cloud Run job | `backend-scoring` | nightly, 02:30 UTC | `python -m scripts.check_drift` |
+| `end-and-purge` | Cloud Run job | `backend-scoring` | nightly, 03:00 UTC | `python -m scripts.end_and_purge` |
 
-All of them use the same image and the same Cloud SQL database.
+All of them use the same image, `us-central1-docker.pkg.dev/team17-mlops-neu/ml/api:<commit>`, and the `mednova` database on Cloud SQL `mednova-db`. `model-metrics` runs before `check-drift` because it rewrites the night's metrics, which the drift check reads.
 
 ## 2. Google Cloud setup
 
+Once, by someone with Owner on the project, from MLModel's `infra/`:
+
 ```bash
-PROJECT=<project-id>; REGION=us-east1
-gcloud config set project $PROJECT
-gcloud services enable run.googleapis.com sqladmin.googleapis.com artifactregistry.googleapis.com \
-  secretmanager.googleapis.com cloudscheduler.googleapis.com iamcredentials.googleapis.com fcm.googleapis.com
-
-# Images
-gcloud artifacts repositories create mednova --repository-format docker --location $REGION
-
-# Database: PostgreSQL 16
-gcloud sql instances create mednova-db --database-version POSTGRES_16 --region $REGION --tier db-f1-micro
-gcloud sql databases create mednova --instance mednova-db
-gcloud sql users create mednova --instance mednova-db --password <a-long-password>
-
-# The identity the API and jobs run as
-gcloud iam service-accounts create mednova-runtime
-RUNTIME=mednova-runtime@$PROJECT.iam.gserviceaccount.com
-for role in roles/cloudsql.client roles/secretmanager.secretAccessor roles/firebase.sdkAdminServiceAgent; do
-  gcloud projects add-iam-policy-binding $PROJECT --member serviceAccount:$RUNTIME --role $role
-done
-# Reading the model registry and harnet10, writing drift reports
-gcloud storage buckets add-iam-policy-binding gs://team17-mlops-neu-models --member serviceAccount:$RUNTIME --role roles/storage.objectViewer
-gcloud storage buckets add-iam-policy-binding gs://team17-mlops-neu-training-data --member serviceAccount:$RUNTIME --role roles/storage.objectAdmin
+gcloud auth application-default login
+terraform init
+terraform apply
 ```
 
-If the Firebase project is a different Google Cloud project, give `$RUNTIME` the **Firebase Authentication Admin** and **Firebase Cloud Messaging Admin** roles there instead.
+| File | What it makes |
+|---|---|
+| `apis.tf` | The APIs, Cloud Scheduler, Logging and Monitoring among them |
+| `backend.tf` | The `mednova` database and user, the two secrets, and the two accounts the Backend runs as. `backend-api` connects to the database and reads the secrets. `backend-scoring` also reads the model registry and harnet10's weights, and writes the drift reports, but can't reach the licensed data in the training-data bucket |
+| `ci_access.tf` | GitHub's sign-in for this repository, and the `backend-deploy` account the workflow runs as (below) |
+
+Still to come: the service and the jobs with their settings, public access to the API, the schedules, and the API's Firebase roles. If the Firebase project is a different Google Cloud project, `backend-api` gets **Firebase Authentication Admin** and **Firebase Cloud Messaging Admin** there.
 
 ## 3. Secrets
 
-```bash
-printf '%s' "postgresql+psycopg://mednova:<password>@/mednova?host=/cloudsql/$PROJECT:$REGION:mednova-db" \
-  | gcloud secrets create database-url --data-file=-
-python -c "import secrets; print(secrets.token_urlsafe(48), end='')" | gcloud secrets create secret-key --data-file=-
-printf '%s' "<firebase web api key>" | gcloud secrets create firebase-web-api-key --data-file=-
-```
+Terraform generates both and keeps them in Secret Manager. Neither is ever in code, config or GitHub.
 
-`SECRET_KEY` scrambles the one-time codes. Changing it makes codes already printed stop working, so set it once.
+| Secret | Read as | What it is |
+|---|---|---|
+| `backend-database-url` | `DATABASE_URL` | The database URL, through the Cloud SQL socket |
+| `backend-secret-key` | `SECRET_KEY` | Scrambles the one-time codes. Changing it makes codes already printed stop working, so it is never replaced |
+
+`FIREBASE_WEB_API_KEY` is still to add.
 
 ## 4. GitHub signs in without a key
 
-```bash
-gcloud iam service-accounts create github-deploy
-DEPLOY=github-deploy@$PROJECT.iam.gserviceaccount.com
-for role in roles/run.admin roles/artifactregistry.writer roles/iam.serviceAccountUser; do
-  gcloud projects add-iam-policy-binding $PROJECT --member serviceAccount:$DEPLOY --role $role
-done
-gcloud iam workload-identity-pools create github --location global
-gcloud iam workload-identity-pools providers create-oidc backend --location global --workload-identity-pool github \
-  --issuer-uri https://token.actions.githubusercontent.com \
-  --attribute-mapping google.subject=assertion.sub,attribute.repository=assertion.repository \
-  --attribute-condition "assertion.repository == 'MLOps-Northeastern-University/Backend'"
-POOL=$(gcloud iam workload-identity-pools describe github --location global --format 'value(name)')
-gcloud iam service-accounts add-iam-policy-binding $DEPLOY --role roles/iam.workloadIdentityUser \
-  --member "principalSet://iam.googleapis.com/$POOL/attribute.repository/MLOps-Northeastern-University/Backend"
-```
+GitHub Actions in this repository sign in as `backend-deploy` through Workload Identity Federation (the `backend` provider in the `github` pool), with a short-lived token instead of a key file. `backend-deploy` can only:
 
-## 5. Repository variables
+- push images to the `ml` repository;
+- update the Cloud Run service and jobs (`roles/run.developer`);
+- run them as `backend-api` or `backend-scoring`, and no other account.
 
-In GitHub: **Settings → Secrets and variables → Actions → Variables**. None of these are secret.
+It can't read the database, the secrets or the buckets.
 
-| Variable | Example |
+## 5. Repository variables and secrets
+
+In GitHub: **Settings → Secrets and variables → Actions**. The variables are set; none of them is secret.
+
+| Variable | Value |
 |---|---|
 | `GCP_PROJECT_ID` | `team17-mlops-neu` |
-| `GCP_REGION` | `us-east1` |
-| `ARTIFACT_REPO` | `mednova` |
-| `CLOUD_SQL_INSTANCE` | `team17-mlops-neu:us-east1:mednova-db` |
-| `GCP_RUNTIME_SERVICE_ACCOUNT` | `mednova-runtime@team17-mlops-neu.iam.gserviceaccount.com` |
-| `GCP_DEPLOY_SERVICE_ACCOUNT` | `github-deploy@team17-mlops-neu.iam.gserviceaccount.com` |
-| `GCP_WORKLOAD_IDENTITY_PROVIDER` | `projects/<number>/locations/global/workloadIdentityPools/github/providers/backend` |
-| `CORS_ORIGINS` | `["https://<portal>.web.app"]` |
+| `GCP_WIF_PROVIDER` | `projects/818790524724/locations/global/workloadIdentityPools/github/providers/backend` |
+| `GCP_SERVICE_ACCOUNT` | `backend-deploy@team17-mlops-neu.iam.gserviceaccount.com` |
 
-Once `GCP_PROJECT_ID` is set, the next merge to `main` deploys.
+The email after each deploy uses the same five secrets as MLModel's alerts, with the same Gmail app password: `ALERT_EMAIL`, `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER` and `SMTP_PASSWORD`. Without them the email is skipped, and a failed email never fails the deploy.
 
-## 6. Schedules
+## 6. The MLModel code in the image
 
-After the first deploy has created the jobs:
-
-```bash
-schedule() {
-  gcloud scheduler jobs create http "$1" --location $REGION --schedule "$2" --time-zone UTC \
-    --uri "https://run.googleapis.com/v2/projects/$PROJECT/locations/$REGION/jobs/$1:run" \
-    --http-method POST --oauth-service-account-email $RUNTIME
-}
-gcloud projects add-iam-policy-binding $PROJECT --member serviceAccount:$RUNTIME --role roles/run.invoker
-schedule mednova-score-hours   "20 * * * *"
-schedule mednova-model-metrics "0 2 * * *"
-schedule mednova-check-drift   "30 2 * * *"
-schedule mednova-end-and-purge "0 3 * * *"
-```
+Scoring runs the MLModel pipelines' own code (`app/scoring/pipelines.py`), copied into the image at build time. `deploy.yml` pins the MLModel commit in `MLMODEL_REF`. To bring in an MLModel change, change that commit in a PR; the merge to `main` deploys it. Never use `main`, the Dockerfile's default: MLModel's `main` still has the old code.
 
 ## 7. The first admin
 
@@ -119,7 +84,10 @@ python -m scripts.set_staff_role <you>@mednova-hospital.org admin
 
 ## Rolling back
 
-- **The API:** in the Cloud Run console, send 100% of traffic to the previous revision, or run `gcloud run services update-traffic mednova-api --to-revisions <revision>=100 --region $REGION`.
+Images are tagged with the commit they were built from. To list them: `gcloud artifacts docker images list us-central1-docker.pkg.dev/team17-mlops-neu/ml/api --include-tags`.
+
+- **The API:** in the Cloud Run console, send 100% of traffic to the previous revision, or run `gcloud run services update-traffic api --to-revisions <revision>=100 --region us-central1`. Later deploys then get no traffic until `gcloud run services update-traffic api --to-latest --region us-central1`.
+- **The jobs:** `gcloud run jobs update <job> --image <older image> --region us-central1`.
 - **A phone model:** Rollback in the care portal's admin area (`POST /v1/admin/models/{id}/rollback`).
 - **The server's scoring model:** point the MLModel registry's `active.json` back at the previous version; the next hourly run uses it.
 - **A migration:** `alembic downgrade -1` from a laptop connected to the database (Cloud SQL Auth Proxy). Check the migration's `downgrade()` first.
