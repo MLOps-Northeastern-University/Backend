@@ -55,6 +55,10 @@ class PrescribedMedicine(MedicineOut):
 # ---------- Patient app ----------
 
 class EnrollRequest(BaseModel):
+    """POST /v1/enroll: the one-time code from the discharge sheet. Case, spaces and
+    dashes don't matter (app/security.py normalize_code), so K7QM-3XPA and k7qm 3xpa
+    are the same code."""
+
     code: str = Field(min_length=8, max_length=12, examples=["K7QM-3XPA"])
 
 
@@ -69,6 +73,10 @@ class PushTokenRequest(BaseModel):
 
 
 class CarePlanResponse(BaseModel):
+    """GET /v1/me/care-plan. packs are the condition pack files as they are (packs/*.json),
+    so a pack change, once deployed, reaches the phones at their next sync with no new
+    app release, as long as it only uses question types the app knows."""
+
     patient_name: str
     conditions: list[str]
     monitoring_days: int
@@ -117,6 +125,7 @@ class RecordingUpload(BaseModel):
 
     @model_validator(mode="after")
     def end_after_start(self):
+        """A task must last some time: an end equal to its start is refused too."""
         if self.task_end <= self.task_start:
             raise ValueError("task_end must be after task_start")
         return self
@@ -166,6 +175,8 @@ class Dose(BaseModel):
 
     @model_validator(mode="after")
     def needs_what_it_says(self):
+        """A taken dose needs its time, an undone one the client_id of the dose to
+        remove, and only a taken dose keeps a taken_at."""
         if self.status == "taken" and self.taken_at is None:
             raise ValueError("A taken dose needs taken_at.")
         if self.status == "undone" and not self.client_id:
@@ -199,6 +210,9 @@ class MessageOut(BaseModel):
 
 
 class MessageList(BaseModel):
+    """has_more is only ever true when the app asked with after: it should then ask
+    again from the newest id it got."""
+
     messages: list[MessageOut]
     has_more: bool
 
@@ -214,12 +228,16 @@ class PatientMessageCreate(BaseModel):
     @field_validator("body")
     @classmethod
     def not_blank(cls, body: str) -> str:
+        """A body of only spaces is refused, and the body is stored trimmed."""
         if not body.strip():
             raise ValueError("body can't be blank")
         return body.strip()
 
 
 class LabOut(BaseModel):
+    """One lab result in GET /v1/me/labs. The PDF isn't in the list: has_file says
+    whether GET /v1/me/labs/{id}/file has one."""
+
     id: str = Field(examples=["lab_14"])
     test_name: str
     value: float | None
@@ -262,6 +280,9 @@ class RequestCreated(BaseModel):
 
 
 class RequestOut(RequestCreated):
+    """One request in GET /v1/me/requests, with what the care team did about it: the
+    status, their note, and the appointment once one is booked (scheduled)."""
+
     type: RequestType
     updated_at: datetime | None
     appointment_id: str | None = Field(examples=["apt_32"])
@@ -283,6 +304,9 @@ class ProfileUpdate(BaseModel):
 
 
 class ProfileOut(BaseModel):
+    """first_name is the first word of full_name, which only the care team can change.
+    preferred_name is the patient's own."""
+
     first_name: str
     preferred_name: str | None
     phone: str | None
@@ -295,6 +319,9 @@ class ProfileResponse(BaseModel):
 
 
 class StopSharingRequest(BaseModel):
+    """POST /v1/me/stop-sharing. The body may be left out; reason is kept as the
+    enrollment's end_reason."""
+
     reason: str = Field(default="patient_choice", max_length=40)
 
 
@@ -306,10 +333,18 @@ class ReadingUpload(BaseModel):
 
 
 class PredictionUpload(BaseModel):
+    """The phone model's results since the last sync. Each item is checked on its own
+    (see POST /v1/me/predictions) and stored whole as the prediction's payload, so a new
+    field from the app needs no change here."""
+
     predictions: list[dict] = Field(max_length=500)
 
 
 class Rejected(BaseModel):
+    """One item that wasn't stored: its place in the batch, its client_id if it had one,
+    and why (UNKNOWN_METRIC, MISSING_FIELD, BAD_NUMBER, BAD_ITEM, BAD_CLIENT_ID or
+    NOT_ON_THE_HOUR). The same item sent again gets the same code."""
+
     index: int
     client_id: str | None
     code: str = Field(examples=["UNKNOWN_METRIC"])
@@ -329,6 +364,8 @@ class WatchChunkUpload(BaseModel):
     client_id: ClientId = Field(examples=["watch:1761379200000:100:60000"])
     start: datetime
     end: datetime
+    # start_ms, rate_hz, counts_per_g and samples repeat the chunk's own header. The API
+    # checks samples against it; the row stores the values sent here.
     start_ms: int
     rate_hz: int = Field(ge=1, le=1000)
     units: str = Field(default="g", max_length=10)
@@ -338,6 +375,8 @@ class WatchChunkUpload(BaseModel):
     worn_minutes: int = Field(ge=0)
     format: Literal["CLA1+gzip"]
     sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    # 8,000,000 base64 characters is about 6 MB of gzip, far above a ten-minute chunk.
+    # app/watch.py separately caps what the chunk may unpack to.
     data: str = Field(max_length=8_000_000)
 
 
@@ -373,6 +412,9 @@ class WristHourList(BaseModel):
 # ---------- Care portal ----------
 
 class CreatePatientRequest(BaseModel):
+    """POST /v1/staff/patients from the care portal, and the /dev page's form: a new
+    patient, for whom the API makes a one-time code for the discharge sheet."""
+
     full_name: str = Field(min_length=1, max_length=200, examples=["Bahadur Washington"])
     phone: str = Field(
         min_length=7,
@@ -393,6 +435,8 @@ class CreatePatientRequest(BaseModel):
     @field_validator("conditions")
     @classmethod
     def remove_repeats(cls, conditions: list[str]) -> list[str]:
+        """Each condition once, in the order given. The order matters: the phone model
+        comes from the first pack whose family has one (app/phone_models.py)."""
         return list(dict.fromkeys(conditions))
 
 
@@ -425,6 +469,9 @@ class PatientUpdate(BaseModel):
 
 
 class CreatePatientResponse(BaseModel):
+    """one_time_code is only ever in this response: the database keeps a keyed hash of
+    it, so it can't be read back later. The portal shows or prints it straight away."""
+
     patient_id: UUID
     one_time_code: str
     code_expires_at: datetime
@@ -514,6 +561,11 @@ class PhoneModelList(BaseModel):
 
 
 class ModelStatusUpload(BaseModel):
+    """POST /v1/me/models/status: what the phone did with a model. status is free text
+    (active, failed, rolled_back, ...) and stored as sent; at is when it happened, on
+    the phone's clock. It decides which night's metrics count it (without it, the
+    time it arrived does)."""
+
     model_id: str = Field(min_length=1, max_length=100)
     status: str = Field(min_length=1, max_length=30, examples=["active"])
     reason: str | None = Field(default=None, max_length=500)

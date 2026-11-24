@@ -7,6 +7,10 @@ import pytest
 
 from app.wrist_features import FEATURE_NAMES, bandpass, clipped_samples, hour_features, still_epochs
 
+# What MLModel's own compute_hour_features returned for the signals below, written by
+# scripts/make_wrist_features_golden.py. The API can't import the pipeline, so app/wrist_features.py is a
+# copy of its maths. If the two drift apart, the server's wrist hours would feed the models inputs unlike
+# the ones they were trained on. When MLModel's feature code changes, regenerate this file with it.
 GOLDEN = json.loads((Path(__file__).parent / "data" / "wrist_features_golden.json").read_text())
 
 
@@ -25,6 +29,9 @@ def signal(kind: str, seconds: int) -> np.ndarray:
     return np.column_stack([x, y, z])
 
 
+# Four cases: a full hour of walking bursts with a 5.2 Hz tremor, ten minutes of the same (so nothing
+# assumes a whole hour), lying still (movement near 0 and still_fraction 1), and a 9 g spike of about a
+# second, past the sensor's 8 g range, which checks the clipping before the magnitude and n_clipped.
 @pytest.mark.parametrize("case", GOLDEN["cases"], ids=[c["signal"] for c in GOLDEN["cases"]])
 def test_features_match_mlmodel(case):
     xyz = signal(case["signal"], case["seconds"])
@@ -38,14 +45,21 @@ def test_features_match_mlmodel(case):
 
 
 def test_too_little_data_has_no_features():
+    """The edge of MIN_VALID_SECONDS (60 s): one second less gives no features, so the hour is marked
+    insufficient_data rather than scored from a few seconds. An off-by-one in the check would show here."""
     assert hour_features(signal("still", 59)) is None
     assert hour_features(signal("still", 60)) is not None
 
 
 def test_bandpass_removes_gravity():
+    """A watch that isn't moving still reads 1 g of gravity. The 0.1-3 Hz movement band must take that
+    steady 1 g out (here 60 s of it), or a still wrist would look like constant movement."""
     assert np.abs(bandpass(np.ones(6000), 0.1, 3.0)).max() < 1e-6
 
 
+# still_epochs is the API's own, for the not-worn check, so no golden case covers it. Lying still gives one
+# still epoch per second and moving gives none. 0.2 s is 20 samples, fewer than sosfiltfilt's padding
+# (FILTER_PAD), so it must return no epochs instead of raising on a very short stretch.
 def test_still_epochs():
     still = still_epochs(signal("still", 30))
     moving = still_epochs(signal("hour", 30))

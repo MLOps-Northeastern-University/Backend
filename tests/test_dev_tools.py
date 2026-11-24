@@ -11,6 +11,9 @@ from app.models import LabResult, Message, ModelMetric, ModelVersion, Patient, P
 from app.routers import dev_tools
 from tests.test_patient_app import at, chunk_body, counts
 
+# app is the one FastAPI app every test module shares. app/main.py already adds the /dev routes when
+# DEV_TOOLS is on (a laptop's .env can turn it on), so they are added here only when missing, never twice.
+# The chunk helpers come from the patient app tests, so the watch data here is built the same way.
 if not any(getattr(route, "path", "").startswith("/dev") for route in app.routes):
     app.include_router(dev_tools.router)
 
@@ -25,6 +28,8 @@ NEW_PATIENT = {
 
 
 def note(response) -> str:
+    """The note a /dev form's 303 redirect carries back to the page in ?note=. The forms answer only with
+    that redirect, so the tests post with follow_redirects=False and read what happened from the note."""
     return parse_qs(urlparse(response.headers["location"]).query)["note"][0]
 
 
@@ -36,6 +41,8 @@ def made(client, db):
     return patient, note(response).split("Code: ")[1]
 
 
+# The database keeps only a scrambled copy of the one-time code, so the page can show it only from the
+# codes dict the router fills while the API runs. Until the phone enrolls, the patient stays pending.
 def test_create_patient_shows_the_code(client, made):
     patient, code = made
 
@@ -46,6 +53,8 @@ def test_create_patient_shows_the_code(client, made):
     assert patient.enrollment.status == "pending"
 
 
+# The message is sent before the phone has enrolled, and is still there for it afterwards. A
+# checkin_request carries the action {"open": "checkin"}, which tells the app to open the check-in.
 def test_message_form_reaches_the_phone(client, db, sign_in, patient_user, made):
     patient, code = made
     client.post("/dev/messages", data={
@@ -87,6 +96,8 @@ def test_prescription_form_replaces_the_list(client, db, made):
     assert names == {"Levodopa/Carbidopa", "Rasagiline"}
 
 
+# Answering "scheduled" with a time does three things the phone sees: the request's status, a new
+# appointment in the care plan that the request points to, and a request_update message to the patient.
 def test_answering_a_request_books_it_and_tells_the_patient(client, db, sign_in, patient_user, made):
     patient, code = made
     sign_in(patient_user)
@@ -142,6 +153,8 @@ def test_page_shows_wrist_hours_from_watch_chunks(client, sign_in, patient_user,
     assert "<td>120</td>" in page and "<td>ok</td>" in page
 
 
+# Only the newest night is shown, so 0.4 from the night before must not appear. A row without a model_id
+# is about the data (wrist hours, chunk delays), and is labelled "(the data)".
 def test_page_shows_the_newest_night_of_model_metrics(client, db):
     db.add_all([
         ModelMetric(night=date(2026, 11, 13), model_id="parkinsons-risk-demo-v1", name="off_recall", value=0.4, count=9),
@@ -158,6 +171,9 @@ def test_page_shows_the_newest_night_of_model_metrics(client, db):
     assert "(the data)" in page
 
 
+# The model form sets the patient's model outright, over any rollout. An id that isn't in the registry is
+# refused, so a typo can't leave the phone asking for a model that doesn't exist. The row is made without a
+# status, so it is a candidate, and model files aren't in git, so with no .tflite it shows "(file missing)".
 def test_model_form_picks_from_the_registry(client, db, made):
     patient, _ = made
     db.add(ModelVersion(

@@ -314,11 +314,12 @@ The API spec is generated from the code and is the contract the app and portal a
 
 Every upload item carries a `client_id`. Sending the same one again is safe: the item counts as accepted and is stored once.
 
-Every request except `/healthz` sends `Authorization: Bearer <Firebase ID token>`. Patients sign in with Google or email. Staff sign in with a hospital email and need a `nurse` or `doctor` role.
+Every request except `/health` and `/healthz` sends `Authorization: Bearer <Firebase ID token>`. Patients sign in with Google or email. Staff sign in with a hospital email and need a `nurse` or `doctor` role.
 
 | Endpoint | Used by | What it does |
 |---|---|---|
-| `GET /healthz` | Cloud Run | Checks the API is running |
+| `GET /health` | The deploy workflow, uptime checks | Checks the API is running. Use this one on Cloud Run: Google's front end answers `/healthz` itself, with a 404 |
+| `GET /healthz` | Laptops, the tests | The same check |
 | `POST /v1/enroll` | Patient app | Links the signed-in account to a patient with the one-time code |
 | `POST /v1/me/push-token` | Patient app | Saves the phone's push notification token |
 | `GET /v1/me/care-plan` | Patient app | The patient's conditions, condition packs, medicines, care team, appointments, and settings |
@@ -411,6 +412,7 @@ Newest first. One row per merged PR.
 
 | Date | Who | What changed | PR |
 |---|---|---|---|
+| 2026-11-23 | Shaikh Basim | `GET /health` next to `/healthz`, and the deploy workflow checks it: on Cloud Run, Google's front end answers `/healthz` itself with a 404, so every deploy would have been reported as failed. Comments and docstrings through the app, scripts, tests and the deploy workflow on why things are as they are | (this PR) |
 | 2026-11-23 | Shaikh Basim | The deploy workflow on the Terraform setup: it signs in as `backend-deploy` through the repository's variables, builds the image with a pinned MLModel commit, then only swaps the image of the `api` service, the `migrate` job and the four scheduled jobs (their settings are Terraform in MLModel's `infra/`), and emails the result. `docs/DEPLOY.md` rewritten to match | (this PR) |
 | 2026-11-23 | Sam Selvaraj | Appointments for Careportal's Appointments tab: the requests queue, booking with a day's free slots and no double booking, moving and cancelling, the list of doctors. Messages both ways (`POST /v1/me/messages`); doses taken or skipped, correctable, only taken ones counted; the clinic's name, phone and hours and the registering doctor in the care plan; PATCH also corrects the name, phone and monitoring days. `dev` merged in: Tejaswini's pushes, PATCH and care routes kept, with migration `eea5896e7642` for the new columns | (this PR) |
 | 2026-11-21 | (fill in) | Every endpoint Careportal proposed: patient list flags, urgency sort and POST search; one PATCH for corrections, monitoring days, side and DBS; care plan; end monitoring; dose response; visits and notes; the admin area (staff, audit log, phone model rollout and rollback, clinic settings); an assistant stub. Staff versions of the /dev forms (care team, appointments, labs, request answers). Pushes for every change the app listens for. Nightly end of monitoring windows and deletion of monitoring data. `staff` table and audit log on every staff action. Alembic migrations, a Cloud Run deploy workflow and docs/DEPLOY.md | — |

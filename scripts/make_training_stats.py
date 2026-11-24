@@ -29,13 +29,21 @@ columns = {name: [] for name in WRIST_FEATURES}
 with table.open(newline="", encoding="utf-8") as f:
     for row in csv.DictReader(f):
         for wrist in ("L", "R"):
+            # Only a wrist the pipeline marked ok for that hour. An hour with one
+            # wrist missing still gives the other.
             if row.get(f"{wrist}_status") != "ok":
                 continue
             for name in WRIST_FEATURES:
                 value = row.get(f"{wrist}_{name}")
+                # An empty cell is a missing value; training_stats leaves it out,
+                # as it does NaN and infinity
                 columns[name].append(float(value) if value else None)
 
 stats = training_stats(columns, f"{table.name}, both wrists pooled (a stand-in for the demo models)")
+# The same statistics go to every model named, since the demo versions read the
+# same 7 inputs. Run seed_models afterwards: it fills in training_stats only for
+# registered models that have none, so a model that already has statistics keeps
+# its old ones even after this file changes.
 MODELS_DIR.mkdir(exist_ok=True)
 for model_id in model_ids:
     path = MODELS_DIR / f"{model_id}.stats.json"

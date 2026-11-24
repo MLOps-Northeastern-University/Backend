@@ -1,6 +1,6 @@
 # Deploying the Backend to Cloud Run
 
-[.github/workflows/deploy.yml](../.github/workflows/deploy.yml) deploys every merge to `main`: it builds the image, runs the database migrations as a Cloud Run job, points the API and the four scheduled jobs at the new image, checks `/healthz`, and emails the team the result. It is skipped until the repository variables below exist, so it doesn't fail before the Google Cloud project is ready.
+[.github/workflows/deploy.yml](../.github/workflows/deploy.yml) deploys every merge to `main`: it builds the image, runs the database migrations as a Cloud Run job, points the API and the four scheduled jobs at the new image, checks `/health`, and emails the team the result. (Not `/healthz`: on Cloud Run, Google's front end answers that path itself, with a 404, before it reaches the API.) It is skipped until the repository variables below exist, so it doesn't fail before the Google Cloud project is ready.
 
 The workflow only changes the image. The service, the jobs, their settings (accounts, env vars, secrets, memory), the schedules and who may call the API are Terraform in MLModel's [infra/](https://github.com/MLOps-Northeastern-University/MLModel/tree/dev/infra), next to the hosted MLflow, in project `team17-mlops-neu`, region `us-central1`. Nothing in Google Cloud is set up by hand.
 

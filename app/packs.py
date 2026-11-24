@@ -15,6 +15,9 @@ COMPARE = {"==": operator.eq, "!=": operator.ne, ">": operator.gt, ">=": operato
 WORDS = {"yes": True, "no": False, "true": True, "false": False}
 
 
+# The packs are files copied into the image and don't change while the API runs,
+# so one read per condition is enough. An edited pack is seen after a restart.
+# Callers share the cached dict, so they read it and never change it.
 @lru_cache
 def load_pack(condition: str) -> dict:
     """Read one condition pack, for example packs/heart_failure.json.
@@ -32,6 +35,9 @@ def check_answers(pack: dict, answers: dict) -> str | None:
     The types are the app's (core/pack/Question.java): a choice answer is one
     of the options, a multi answer a list of them, a number answer a number
     between min and max, a text answer at most 500 characters."""
+    # The app builds its check-in from the same pack, but the API checks again:
+    # stored answers are scored later (the model metrics, the scoring job's check-in
+    # events) and can open alerts, so one that doesn't fit the pack must not get in.
     questions = {q["id"]: q for q in pack["questionnaire"]["questions"]}
 
     for question_id, value in answers.items():
@@ -58,6 +64,9 @@ def check_answers(pack: dict, answers: dict) -> str | None:
 
 def rule_value(text: str):
     """The value on the right of a rule: true or false, a quoted text, or a number. None otherwise."""
+    # Unquoted yes and no are booleans, so they only match a true or false answer.
+    # A choice answer such as "Yes" needs the quoted form, as FALL_REPORTED in
+    # packs/parkinsons.json writes it (answers.fall == "Yes").
     if text.lower() in WORDS:
         return WORDS[text.lower()]
     if len(text) >= 2 and text[0] == text[-1] and text[0] in "'\"":
@@ -74,12 +83,15 @@ def fired_rules(pack: dict, answers: dict) -> list[dict]:
     As on the phone, a rule about something that isn't answered (a reading such
     as glucose, or a skipped question) never fires, nor does one that doesn't parse.
     """
+    # POST /v1/me/responses calls this for a new check-in only, and opens one
+    # alert per rule returned, so a check-in sent again never opens a second.
     fired = []
     for rule in pack.get("safety_rules", []):
         match = RULE.match(rule.get("when") or "")
         if not match:
             continue
         name, op, text = match.groups()
+        # A rule may name the question as answers.fall or just fall
         answer = answers.get(name.removeprefix("answers."))
         value = rule_value(text)
         # True and False count as numbers in Python, so only compare like with like

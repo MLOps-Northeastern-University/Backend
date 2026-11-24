@@ -83,8 +83,12 @@ from app.wrist_hours import update_hours_near, wrist_hour_view
 
 router = APIRouter(prefix="/v1", tags=["Patient app"])
 
+# One message for unknown, used and expired codes alike, so someone trying codes
+# learns nothing about which ones exist
 INVALID_CODE = "This code is invalid or has expired. Ask your care team for a new one."
 
+# What every endpoint behind current_enrollment (app/auth.py) can answer. The 403 for
+# ended monitoring is also the app's cue to delete what it holds on the phone.
 PATIENT_ERRORS = {
     401: {"description": "Not signed in to Firebase"},
     403: {"description": "Account not linked to a patient, or monitoring ended"},
@@ -299,6 +303,8 @@ def upload_responses(
             period_end=period_start + timedelta(hours=1) if period_start else None,
         )
         db.add(saved)
+        # The alerts go in the same commit as the check-in, so a stored check-in always has
+        # its alerts, and a check-in dropped below as a duplicate takes its alerts with it
         for rule in fired_rules(pack, body.answers):
             db.add(Alert(
                 patient_id=enrollment.patient_id,
@@ -340,6 +346,9 @@ def upload_doses(
             )
         )
     )
+    # Earlier prescriptions count, so a dose logged before the care team changed the
+    # prescription (every medicine then gets a new id) and sent after is still kept.
+    # A medicine that was never this patient's fails the whole batch.
     if sent_ids - own_ids:
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_CONTENT, "One or more medicines aren't on this patient's prescription."
@@ -396,10 +405,13 @@ def get_messages(
     after_number = parse_public_id("msg", after)
     query = select(Message).where(Message.patient_id == enrollment.patient_id)
 
+    # Without after (the app has no messages yet), the newest page, so a long thread
+    # opens on what is current rather than on its first 50
     if after_number is None:
         newest = db.scalars(query.order_by(Message.id.desc()).limit(MESSAGES_PER_CALL)).all()
         return MessageList(messages=[message_view(m) for m in reversed(newest)], has_more=False)
 
+    # One more than a page, only to learn whether there are more
     rows = db.scalars(
         query.where(Message.id > after_number).order_by(Message.id).limit(MESSAGES_PER_CALL + 1)
     ).all()
@@ -480,6 +492,7 @@ def get_lab_file(
     """The lab report as a PDF."""
     number = parse_public_id("lab", lab_id)
     lab = db.get(LabResult, number) if number is not None else None
+    # Another patient's lab answers 404, the same as a missing one, so ids can't be probed
     if lab is None or lab.patient_id != enrollment.patient_id or lab.file is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "This result has no file.")
     return Response(content=lab.file, media_type="application/pdf")
@@ -526,6 +539,8 @@ def create_request(
 
 
 def as_utc_iso(moment: datetime) -> str:
+    """A time as ISO 8601 text in UTC, for the JSON column preferred_times, which
+    can't hold a datetime. A time without a zone is taken as UTC."""
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=UTC)
     return moment.astimezone(UTC).isoformat()
@@ -554,10 +569,14 @@ def update_profile(
     """Change the patient's phone, preferred name, or email. Send only what
     changes. The version goes up by one on each change."""
     patient = enrollment.patient
+    # Only the fields the app sent. The phone number can't be empty in the patients
+    # table, so null is refused for it; preferred_name and email may be cleared.
     sent = body.model_dump(exclude_unset=True)
     if sent.get("phone", "") is None:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "The phone number can't be removed.")
 
+    # Only real changes are kept, as one ProfileChange for the care team to see, and the
+    # version goes up once per call however many fields changed
     changes = {field: value for field, value in sent.items() if getattr(patient, field) != value}
     if changes:
         for field, value in changes.items():
@@ -585,6 +604,9 @@ def stop_sharing(
 ):
     """The patient stops sharing. Monitoring ends at once: every later call
     from this account answers 403, and the app deletes what it holds."""
+    # end_monitoring also forgets the push token, so nothing more is pushed to this
+    # phone. What the phone sent stays on the server for DATA_RETENTION_DAYS, then the
+    # nightly end-and-purge job deletes it (app/retention.py).
     end_monitoring(enrollment, (body or StopSharingRequest()).reason)
     db.commit()
 
@@ -596,6 +618,8 @@ POINT_METRICS = {"blood_glucose", "weight", "oxygen_saturation", "resting_heart_
 PERIOD_METRICS = {"heart_rate", "steps", "sleep_session"}
 KNOWN_METRICS = POINT_METRICS | PERIOD_METRICS | {"blood_pressure"}
 
+# Built once and reused for every item: upload items are plain dicts, so their times
+# are read here with Pydantic's own datetime rules rather than by a schema
 moment = TypeAdapter(datetime)
 
 
@@ -646,6 +670,9 @@ def has_bad_number(value) -> bool:
 def store_batch(db: Session, model, patient_id, items: list[dict], check, make_row) -> UploadResult:
     """Check each item on its own, store the good ones once each, and say why
     the others weren't stored. An item already stored counts as accepted."""
+    # One query for the client ids already stored. seen then grows as items are added, so
+    # an item repeated within the same batch is stored once too. An item already stored
+    # still counts as accepted, so a resend after a lost reply reads as a success.
     client_ids = [item.get("client_id") if isinstance(item, dict) else None for item in items]
     seen = stored_client_ids(db, model, patient_id, [c for c in client_ids if isinstance(c, str)])
     accepted, rejected = 0, []
@@ -712,6 +739,9 @@ def upload_readings(
 
 
 def check_prediction(item: dict) -> tuple[str | None, dict]:
+    """A reject code for one prediction, or None and its times. It needs a model_id;
+    hour_start, when it can be read, must be on the hour. A made_at or hour_start
+    that can't be read is stored as empty rather than rejected."""
     model_id = item.get("model_id")
     if not isinstance(model_id, str) or not model_id or len(model_id) > 100:
         return "MISSING_FIELD", {}
@@ -743,6 +773,8 @@ def upload_predictions(
     it (BAD_NUMBER)."""
 
     def make_row(item, client_id, fields):
+        # output is kept only in the phone model's shape, a list; anything else stays in
+        # payload alone. pack_id is cut to fit its column rather than failing the batch.
         pack_id = item.get("pack_id")
         output = item.get("output")
         return Prediction(
@@ -785,6 +817,8 @@ def upload_watch_chunk(
         data = base64.b64decode(body.data, validate=True)
     except (binascii.Error, ValueError):
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "data isn't base64.") from None
+    # The sha256 is of the gzip bytes, so a chunk damaged on the way is refused before
+    # anything is unpacked. Then the chunk must read as CLA1 and hold the samples it says.
     if sha256_hex(data) != body.sha256:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "The chunk doesn't match its sha256.")
     try:
@@ -821,9 +855,13 @@ def upload_watch_chunk(
             mean_magnitude_g=chunk["mean_magnitude_g"],
         )
         db.add(saved)
+        # The chunk is committed before its hours are worked out, so it is kept even if
+        # that step fails. Its hours are then worked out again by the next chunk near it
+        # (update_hours_near reaches WRIST_NONWEAR_MINUTES back) or scripts/compute_wrist_hours.py.
         try:
             db.commit()
         except IntegrityError:
+            # The same chunk arrived twice at once; the other call stored it and works out its hours
             db.rollback()
             saved = earlier()
         else:
@@ -850,6 +888,8 @@ def get_wrist_hours(
     watch chunks, for the phone's model. Without since, only the last finished
     hour. A chunk that arrives late can still change an hour: computed_at says
     when it was worked out."""
+    # Finished means the clock hour has ended. Its last chunks may still be on their
+    # way, so the phone can ask for an hour again and compare computed_at.
     finished = select(WristHour).where(
         WristHour.patient_id == enrollment.patient_id,
         WristHour.hour_start <= utc_now() - timedelta(hours=1),
@@ -892,6 +932,9 @@ def get_model_file(
 ):
     """The model file, with its sha256 in the X-Model-SHA256 header. The
     current model, the one before it, and the pack's active model can be downloaded."""
+    # A model this patient may not have answers 404, the same as one whose file is missing.
+    # The header's sha256 is worked out from the bytes sent, so the phone can check the
+    # download against it and against the sha256 GET /v1/me/models gave.
     allowed = downloadable_model_ids(db, enrollment)
     path = model_file(db.get(ModelVersion, model_id)) if model_id in allowed else None
     if path is None:
@@ -912,5 +955,7 @@ def post_model_status(
 ):
     """What the phone did with a model: started using it, refused it (wrong
     sha256, failed test cases), or went back to the one before."""
+    # Only logged, for /dev, the care portal's model pages and the nightly status_<status>
+    # metrics. A report never changes which model the patient is assigned.
     db.add(ModelStatus(patient_id=enrollment.patient_id, **body.model_dump()))
     db.commit()

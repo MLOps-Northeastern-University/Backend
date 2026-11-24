@@ -37,6 +37,10 @@ def parkinsons_demo(version: int, expected: tuple[float, float]) -> dict:
         "min_app_version": "1.0.0",
         "inputs": WRIST_FEATURES,
         "output": {"name": "off_risk", "nudge_above": 0.8},
+        # Fixed inputs with the answers this version gives. The phone runs them
+        # before using a downloaded model, so a wrong file, or a model that loads
+        # but computes something else, is refused and reported to
+        # POST /v1/me/models/status. Each version has its own expected answers.
         "test_cases": [
             {"inputs": [0.03, 0.03, 0.08, 0.6, 0.08, 0.12, 1.2], "expected": [expected[0]], "tolerance": 0.01},
             {"inputs": [0.07, 0.06, 0.17, 0.12, 0.011, 0.014, 0.157], "expected": [expected[1]], "tolerance": 0.01},
@@ -61,6 +65,9 @@ def register_model(db: Session, entry: dict, status: str = "candidate", rollout_
     """Add a model from the models folder to the registry, with its file's size and
     sha256 and its training statistics. None when the file isn't there. A model
     already registered keeps its rollout; only missing training statistics are added."""
+    # Nor is its file read again: phones are given the sha256 stored here, so a
+    # .tflite replaced under the same model_id would fail their check. A changed
+    # model needs a new model_id.
     existing = db.get(ModelVersion, entry["model_id"])
     if existing is not None:
         if existing.training_stats is None:
@@ -89,6 +96,8 @@ def model_file(model: ModelVersion | None) -> Path | None:
     """The model's file in the models folder, or None when it isn't there."""
     if model is None:
         return None
+    # Only the file name is used, so a tflite_path can never point outside the
+    # models folder
     path = MODELS_DIR / Path(model.tflite_path).name
     return path if path.is_file() else None
 
@@ -117,12 +126,16 @@ def rollout_bucket(patient_id: UUID, model_id: str) -> int:
     """A number from 0 to 99 for this patient and model, the same every time.
     Patients under a canary's rollout_percent get it, so raising the percent
     keeps the patients who already have it. Each model splits patients afresh."""
+    # sha256 rather than Python's hash(), which changes from one process to the
+    # next, so every API instance and restart puts a patient in the same bucket
     digest = hashlib.sha256(f"{model_id}:{patient_id}".encode()).digest()
     return int.from_bytes(digest[:8], "big") % 100
 
 
 def family_rollout(db: Session, family: str) -> tuple[ModelVersion | None, ModelVersion | None]:
     """The family's newest canary and newest active model."""
+    # Nothing in the table stops two canaries or two actives in one family, so
+    # the highest version of each wins
     models = db.scalars(
         select(ModelVersion)
         .where(ModelVersion.family == family, ModelVersion.status.in_(("canary", "active")))
@@ -144,6 +157,9 @@ def assigned_model(db: Session, enrollment: Enrollment) -> ModelVersion | None:
     canary if they are in its share, else the pack's active model."""
     if enrollment.model_id is not None:
         return db.get(ModelVersion, enrollment.model_id) if enrollment.model_id else None  # "" means no model
+    # Packs in the order of the patient's conditions: the first family with a
+    # canary they fall under, or with an active model, decides. A family with
+    # neither is skipped, so a patient may get the next pack's model.
     for family in pack_families(enrollment):
         canary, active = family_rollout(db, family)
         if canary and rollout_bucket(enrollment.patient_id, canary.model_id) < canary.rollout_percent:
@@ -156,6 +172,8 @@ def assigned_model(db: Session, enrollment: Enrollment) -> ModelVersion | None:
 def downloadable_model_ids(db: Session, enrollment: Enrollment) -> set[str]:
     """The models this patient's phone may download: the one it should run, the
     one before it, and each pack's active model, so a phone on a canary can go back."""
+    # GET /v1/me/models/{model_id}/file serves only these, so a phone can't fetch
+    # a candidate, or another patient's canary, by guessing its model_id
     current = assigned_model(db, enrollment)
     ids = {current.model_id if current else None, enrollment.previous_model_id}
     for family in pack_families(enrollment):
