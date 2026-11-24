@@ -150,6 +150,9 @@ def kinesia_score(response: QuestionnaireResponse) -> int | None:
 
 def newest_per_hour(predictions: list[Prediction]) -> list[Prediction]:
     """One prediction per patient, model and hour: the last one made, if the phone scored the hour again."""
+    # A phone may score an hour again, for example after a late chunk changed its
+    # wrist hour. Counting both would weigh that hour twice in every metric.
+    # Predictions with no hour_start can't be matched, so they are all kept.
     newest, other = {}, []
     for p in sorted(predictions, key=lambda p: as_utc(p.made_at or p.received_at)):
         if p.hour_start is None:
@@ -162,6 +165,8 @@ def newest_per_hour(predictions: list[Prediction]) -> list[Prediction]:
 def phone_predictions(db: Session, start: datetime, end: datetime) -> dict[str, list[Prediction]]:
     """What the models scored from start to end, by model: the phones' and the server's (each model
     has its own model_id). A prediction's time is its hour's, or when it was made."""
+    # The hour first, so a prediction counts on the night of the hour it scored,
+    # not the night a phone that was offline got round to sending it
     when = func.coalesce(Prediction.hour_start, Prediction.made_at, Prediction.received_at)
     by_model = defaultdict(list)
     for p in newest_per_hour(db.scalars(
@@ -173,6 +178,10 @@ def phone_predictions(db: Session, start: datetime, end: datetime) -> dict[str, 
 
 def agreement(pairs: list[tuple]) -> list[tuple]:
     """(name, value, count, details) for (patient_id, off_risk, reported off) pairs."""
+    # off_recall: of the hours the patient said OFF, the share the model called OFF.
+    # off_precision: of the model's OFF calls, the share the patient agreed with.
+    # brier: the mean squared gap between the risk and the patient's 0 or 1 (lower is better).
+    # Unlike accuracy it looks at how sure the model was, not only which side of the cut-off.
     risk = np.array([p[1] for p in pairs])
     off = np.array([p[2] for p in pairs], dtype=bool)
     said_off = risk >= OFF_CUTOFF
@@ -272,6 +281,8 @@ def compute_night(db: Session, night: date) -> int:
                                  "mean": float(values.mean()), "training_mean": stats[name]["mean"]})
 
     # What the phones did with each model
+    # Counted on the night the phone says it happened (its at, when sent). A status
+    # sent twice is two rows (model_statuses has no client_id), so it counts twice.
     status_when = func.coalesce(ModelStatus.at, ModelStatus.received_at)
     for model_id, status, count in db.execute(
         select(ModelStatus.model_id, ModelStatus.status, func.count())
@@ -291,6 +302,9 @@ def compute_night(db: Session, night: date) -> int:
         usable = [h.status == "ok" and h.worn and h.valid_seconds >= MIN_VALID_FRACTION * 3600 for h in hours]
         add(None, "usable_hour_share", np.mean(usable), len(hours))
 
+    # How long after a chunk ended it reached the server. A high p95 means phones
+    # send their chunks late, so wrist hours fill in late, and the hourly scoring
+    # (which scores each hour once) may have scored an hour before all of it came.
     delays = [
         (as_utc(received) - as_utc(chunk_end)).total_seconds() / 60
         for received, chunk_end in db.execute(
@@ -301,6 +315,10 @@ def compute_night(db: Session, night: date) -> int:
         add(None, "chunk_delay_minutes_p95", np.percentile(delays, 95), len(delays),
             details={"p50": float(np.percentile(delays, 50))})
 
+    # Replace the night in one commit, so a run that fails part way leaves the old
+    # numbers. Every row of the night goes, psi_p_off from scripts/check_drift.py
+    # too, which is why the nightly model-metrics job runs before check-drift. After
+    # running this by hand for an old night, run check_drift for that night again.
     db.execute(delete(ModelMetric).where(ModelMetric.night == night))
     db.add_all(rows)
     db.commit()

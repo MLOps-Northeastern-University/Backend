@@ -11,6 +11,9 @@ from app.model_metrics import DRIFT_NIGHTS, MIN_DRIFT_VALUES, MIN_PATIENTS, comp
 from app.models import ModelMetric, ModelStatus, ModelVersion, Prediction, QuestionnaireResponse, WatchChunk, WristHour
 from app.phone_models import WRIST_FEATURES, parkinsons_demo
 
+# Every test works out the night of NIGHT (one UTC day) and scores hours from HOUR, 14:00 that day.
+# INPUTS are the seven wrist features of the demo model's second test case, in WRIST_FEATURES order,
+# so a prediction made with them looks like one a phone would send for an ordinary hour.
 NIGHT = date(2026, 11, 14)
 HOUR = datetime(2026, 11, 14, 14, tzinfo=UTC)
 MODEL = "parkinsons-risk-demo-v1"
@@ -23,6 +26,8 @@ ASLEEP = "Asleep"
 
 
 def register(db, stats=None):
+    """Put the Parkinson's demo model in the registry, active for every patient. Its nudge_above is 0.8.
+    stats are its training statistics; without them no psi_ rows can be worked out."""
     entry = parkinsons_demo(1, (0.99, 0.11))
     db.add(ModelVersion(**entry, tflite_path=f"{MODEL}.tflite", sha256="0" * 64, size_bytes=1, status="active",
                         rollout_percent=100, training_stats=stats))
@@ -45,6 +50,8 @@ def predict(db, who, risk, hour=HOUR, minutes_after=70, inputs=INPUTS, model_id=
 
 
 def check_in(db, who, kinesia=None, hour=HOUR, minutes_after=80, **other_answers):
+    """One Parkinson's check-in about the hour starting at hour. With kinesia None the question is left
+    out of the answers altogether, and other_answers adds the pack's other questions, such as tremor."""
     db.add(QuestionnaireResponse(
         patient_id=who.id, client_id=str(uuid4()), condition="parkinsons", pack_version=2,
         answers=({"kinesia": kinesia} if kinesia else {}) | other_answers,
@@ -60,6 +67,9 @@ def metrics(db, night=NIGHT) -> dict:
     return {(m.model_id, m.name, m.slice): m for m in db.scalars(select(ModelMetric).where(ModelMetric.night == night))}
 
 
+# The four hours put one pair in each cell of the confusion matrix at the 0.5 cut-off: 0.9 and OFF (tp),
+# 0.6 and Good (fp), 0.3 and OFF (fn), 0.1 and Good (tn). Recall, precision and accuracy all come out at
+# 0.5, the details must hold each count, and brier is checked against the four squared errors by hand.
 def test_scored_hours_measured_against_check_ins(db):
     register(db)
     who = patient(db)
@@ -110,6 +120,9 @@ def test_asleep_and_unmatched_hours_are_left_out(db):
     assert found[(MODEL, "checkin_pairs", "all")].value == 1
 
 
+# A phone can score the same hour twice, and a patient can answer about it twice. Only the newest of
+# each is used (newest_per_hour, and check-ins read in answered_at order), so the pair is 0.2 against
+# Good, a true negative. Had the older prediction or the older check-in been used, it would not be.
 def test_newest_prediction_and_check_in_for_an_hour_count(db):
     register(db)
     who = patient(db)
@@ -141,6 +154,10 @@ def test_a_later_check_in_without_kinesia_keeps_the_label(db):
     assert found[(MODEL, "off_recall", "all")].value == 1.0
 
 
+# Slices by sex and by age group are written only when every group in that dimension has at least
+# MIN_PATIENTS (5) patients, so a slice never describes one or two people who could be picked out.
+# The next two tests cover the other side: a small group, and a single patient who gets only "all".
+# All ten patients here are 65 or over, so the age dimension has one group, 65+.
 def test_groups_of_five_patients_are_written(db):
     register(db)
     people = [patient(db, "male", 67) for _ in range(MIN_PATIENTS)] + [patient(db, "female", 70)
@@ -188,6 +205,10 @@ def test_working_out_a_night_again_replaces_it(db):
     assert first == again == db.scalar(select(func.count()).select_from(ModelMetric))
 
 
+# First psi() on its own: a sample with the training spread scores under 0.1, and one whose mean has moved
+# by 2.5 standard deviations scores over 0.25, the line for a big shift. Then the nightly job: 200 inputs
+# from the night and the days before it are enough for a number. The one prediction DRIFT_NIGHTS days back
+# is outside the window, which the count of exactly MIN_DRIFT_VALUES shows.
 def test_inputs_drifting_from_the_training_data(db):
     rng = np.random.default_rng(0)
     trained = rng.normal(0.07, 0.02, 2000)
@@ -245,6 +266,9 @@ def test_what_the_phones_did_with_the_model(db):
     assert (found[(MODEL, "status_failed", "all")].value, found[(MODEL, "status_active", "all")].value) == (2, 1)
 
 
+# The data rows have no model_id. Of the three hours only the first is usable: one is recorded but not
+# worn, and one is worn but has 30 s of data, under MIN_VALID_FRACTION of the hour. The chunks reach the
+# server 2, 4 and 30 minutes after they end, so the median delay is 4 minutes.
 def test_data_health_numbers(db):
     who = patient(db)
     hours = [("ok", True, 3600), ("ok", False, 3600), ("insufficient_data", True, 30)]
@@ -272,6 +296,9 @@ def test_data_health_numbers(db):
     assert found[(None, "chunk_delay_minutes_p95", "all")].details["p50"] == 4
 
 
+# The other tests write rows straight to the database. This one sends them through the API, so it would
+# catch the upload routes storing hour_start or period_start in a form compute_night can't pair, such as a
+# time that isn't read as UTC: the check-in and the prediction would then never meet.
 def test_check_in_and_prediction_sent_by_the_app_are_matched(client, db, sign_in, patient_user):
     register(db)
     _, code = create_patient_with_code(db, full_name="Test Patient", phone="+1 555 0100", age=67, sex="male",

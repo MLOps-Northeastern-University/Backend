@@ -57,6 +57,8 @@ class Stretch:
 
     def index_at(self, ms: float) -> int:
         """The first sample at or after ms, from 0 to the number of samples."""
+        # The tiny nudge keeps a time that lands on a sample, give or take float
+        # error, on that sample instead of rounding up to the next one
         i = math.ceil((ms - self.start_ms) * self.rate_hz / 1000 - 1e-9)
         return min(max(i, 0), len(self.counts))
 
@@ -67,6 +69,9 @@ class Stretch:
 def load_stretches(db: Session, patient_id, start_ms: float, end_ms: float) -> list[Stretch]:
     """The patient's chunks with samples between start_ms and end_ms, oldest first."""
     chunk_end = WatchChunk.start_ms + WatchChunk.samples * 1000 / WatchChunk.rate_hz
+    # By start, then by arrival: where chunks overlap, the one that starts first
+    # keeps its samples (the first received, for two with the same start) and
+    # the later one is trimmed below
     rows = db.scalars(
         select(WatchChunk)
         .where(WatchChunk.patient_id == patient_id, WatchChunk.start_ms < end_ms, chunk_end > start_ms)
@@ -121,6 +126,9 @@ def hour_row(patient_id, hour_ms: int, stretches: list[Stretch], off_wrist: list
     if not covering:
         return None
 
+    # Only 100 Hz chunks feed the features: the filters and epochs assume RATE_HZ,
+    # the rate MLModel trained on. A chunk at another rate still counts in
+    # chunk_count, and an hour with only such chunks gets status unsupported_rate.
     # (first sample's time, last sample's time, samples in g) of each 100 Hz chunk
     parts = []
     for stretch in covering:
@@ -132,6 +140,8 @@ def hour_row(patient_id, hour_ms: int, stretches: list[Stretch], off_wrist: list
 
     valid_seconds = round(len(xyz) / RATE_HZ)
     worn_seconds = max(0, valid_seconds - round(overlap_ms(off_wrist, hour_ms, end_ms) / 1000))
+    # The hour's last chunk (by start time) names its wrist, in case the watch
+    # settings moved the watch to the other wrist part way through
     return {
         "patient_id": patient_id,
         "hour_start": datetime.fromtimestamp(hour_ms / 1000, UTC),
@@ -164,6 +174,9 @@ def update_hours(db: Session, patient_id, start_ms: float, end_ms: float) -> int
         row = hour_row(patient_id, hour_ms, stretches, off_wrist)
         if row is None:
             continue
+        # One row per patient and hour (the table's unique constraint): a new hour
+        # is inserted, a known one has every value replaced but keeps its id. Two
+        # uploads for the same hour at once can't make two rows this way.
         statement = insert(WristHour).values(id=uuid.uuid4(), **row)
         db.execute(statement.on_conflict_do_update(
             index_elements=["patient_id", "hour_start"],
@@ -176,11 +189,16 @@ def update_hours(db: Session, patient_id, start_ms: float, end_ms: float) -> int
 def update_hours_near(db: Session, patient_id, start_ms: float, end_ms: float) -> int:
     """After a new chunk from start_ms to end_ms: the hours it covers, and the
     hours around it whose not-worn time it can change."""
+    # POST /v1/me/watch-chunks calls this in the upload's own request, right after
+    # the chunk is stored, so the hour is ready for the phone, the portal and the
+    # hourly score-hours job with no queue in between.
     margin = settings.wrist_nonwear_minutes * 60_000
     return update_hours(db, patient_id, start_ms - margin, end_ms + margin)
 
 
 def wrist_hour_view(hour: WristHour) -> WristHourOut:
+    """The hour as GET /v1/me/wrist-hours gives it to the phone, with the model's
+    inputs gathered into one features dict, which is empty unless status is ok."""
     return WristHourOut(
         hour_start=as_utc(hour.hour_start),
         wrist=hour.wrist,

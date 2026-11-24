@@ -50,6 +50,9 @@ def clipped_samples(xyz: np.ndarray) -> int:
 
 
 def magnitude(xyz: np.ndarray) -> np.ndarray:
+    """Each sample's size in g, with every axis first clipped to the sensor's
+    range as the pipeline does. The size is the same however the watch is
+    turned on the wrist, so the features don't depend on how it was put on."""
     return np.sqrt((np.clip(xyz, *ACCEL_RANGE_G) ** 2).sum(axis=1))
 
 
@@ -65,12 +68,17 @@ def hour_features(xyz: np.ndarray) -> dict | None:
     than MIN_VALID_SECONDS of samples. tremor_ratio is None if movement is exactly 0."""
     if len(xyz) < RATE_HZ * MIN_VALID_SECONDS:
         return None
+    # One magnitude, two bands: 0.1-3 Hz is everyday movement (walking, reaching),
+    # 4-8 Hz is where Parkinson's tremor sits. Both end up as one value per second.
     mag = magnitude(xyz)
     move = epoch_means(np.abs(bandpass(mag, *MOVEMENT_BAND_HZ)))
     tremor = epoch_means(np.abs(bandpass(mag, *TREMOR_BAND_HZ)))
 
     move_mean = float(move.mean())
     tremor_mean = float(tremor.mean())
+    # still_fraction is the share of seconds under STILL_G of movement.
+    # tremor_ratio is tremor against everyday movement: high when the 4-8 Hz band
+    # is busy and the rest is quiet, as with a tremor at rest.
     return {
         "move_mean": move_mean,
         "move_std": float(move.std()),
@@ -86,6 +94,9 @@ def still_epochs(xyz: np.ndarray) -> np.ndarray:
     """For each whole epoch of one unbroken stretch of samples, whether it was
     still (movement under STILL_G), for the not-worn check. Not in MLModel,
     which tells non-wear from the watch's temperature."""
+    # app/wrist_hours.py calls this once per stored chunk, not on the joined hour,
+    # so a gap between chunks is never filtered into a still stretch. A stretch
+    # this short can't be filtered and has no whole epoch anyway.
     if len(xyz) <= FILTER_PAD:
         return np.zeros(len(xyz) // EPOCH, dtype=bool)
     move = epoch_means(np.abs(bandpass(magnitude(xyz), *MOVEMENT_BAND_HZ)))

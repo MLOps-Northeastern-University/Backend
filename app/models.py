@@ -12,6 +12,8 @@ CLIENT_ID_LENGTH = 128
 
 
 def utc_now():
+    """The time now, in UTC. The columns below take the function itself as their
+    default, so each row gets the moment it was made, not when this module loaded."""
     return datetime.now(UTC)
 
 
@@ -37,6 +39,9 @@ class Patient(Base):
     # Age when enrolled, and sex. Both are model inputs, so they are required.
     age: Mapped[int] = mapped_column()
     sex: Mapped[str] = mapped_column(String(10))
+    # Like ["parkinsons"]. Each names a pack in packs/ (app/packs.py), which sets the
+    # check-in questions, safety rules and phone model family; the watch data and
+    # server scoring are for parkinsons only.
     conditions: Mapped[list[str]] = mapped_column(JSON)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
@@ -141,6 +146,11 @@ class QuestionnaireResponse(Base):
     """One set of answers to a condition pack's check-in questions."""
 
     __tablename__ = "responses"
+    # One row per phone item. The app resends from its outbox until it hears back, and the
+    # routers look for an earlier copy by client_id first; this constraint is the backstop
+    # for a resend that races the first copy, which then can't be stored twice. Readings,
+    # doses, predictions, watch chunks and requests have the same pair. Rows without a
+    # client_id never clash (PostgreSQL treats each NULL as different).
     __table_args__ = (UniqueConstraint("patient_id", "client_id"),)
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
@@ -243,6 +253,8 @@ class Message(Base):
     type: Mapped[str] = mapped_column(String(30))
     # care_team or patient
     sender: Mapped[str] = mapped_column(String(10), default="care_team", server_default="care_team")
+    # client_id is only indexed, not a unique pair as on the phone's other items:
+    # POST /v1/me/messages looks for an earlier copy itself, and care team messages have none.
     # The app's id for a patient's message, so sending it again saves it once
     client_id: Mapped[str | None] = mapped_column(String(128), index=True)
     title: Mapped[str] = mapped_column(String(200))
@@ -350,7 +362,13 @@ class Prediction(Base):
     hour_start: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # phone, or server for the server's own run of the same model
     source: Mapped[str] = mapped_column(String(10), default="phone")
+    # The phone's model gives a list ([off_risk]). The hourly score-hours job writes a dict
+    # instead ({"worn", "probs", "p_off", "p_asleep", "p_any_tremor"}, app/scoring/outputs.py):
+    # JSON holds either, and model_metrics.off_risk reads both.
     output: Mapped[list | None] = mapped_column(JSON)
+    # The item as sent. A phone's may carry the model's inputs, latency_ms and nudged, which
+    # the nightly metrics (drift, latency) and /dev read; the server's names the release
+    # and the kinds of input it used.
     payload: Mapped[dict] = mapped_column(JSON)
 
     received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
@@ -369,6 +387,8 @@ class WatchChunk(Base):
     # "watch:<start_ms>:<rate>:<samples>", the same for the same chunk
     client_id: Mapped[str] = mapped_column(String(CLIENT_ID_LENGTH))
 
+    # start and end as times, for range queries (the nightly chunk delay) and display;
+    # start_ms to the millisecond, which the wrist hour maths works from
     start: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     end: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     start_ms: Mapped[int] = mapped_column(BigInteger)
@@ -377,6 +397,9 @@ class WatchChunk(Base):
     counts_per_g: Mapped[int] = mapped_column()
     samples: Mapped[int] = mapped_column()
     wrist: Mapped[str] = mapped_column(String(20))
+    # The watch's own count of worn minutes in the chunk. The server's scoring takes it as
+    # the worn flag (app/scoring/inputs.py), as the watch has no temperature sensor;
+    # wrist_hours judges wear from long still stretches instead.
     worn_minutes: Mapped[int] = mapped_column()
     format: Mapped[str] = mapped_column(String(20))
     sha256: Mapped[str] = mapped_column(String(64))
@@ -391,6 +414,8 @@ class ModelStatus(Base):
     """What the phone did with a model: active, failed its test cases, rolled back, and so on."""
 
     __tablename__ = "model_statuses"
+    # No client_id: every report is a new row, kept as a log of what the phone did.
+    # The nightly metrics count them by status as status_<status>.
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
     patient_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("patients.id"), index=True)
@@ -415,6 +440,9 @@ class WristHour(Base):
     table. Worked out again each time a chunk for the hour arrives."""
 
     __tablename__ = "wrist_hours"
+    # One row per patient and hour, replaced in place (app/wrist_hours.py update_hours).
+    # Read by the hourly score-hours job (which hours have data, and these features), the
+    # portal's wear time, GET /v1/me/wrist-hours for the phone, and the nightly metrics.
     __table_args__ = (UniqueConstraint("patient_id", "hour_start"),)
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
@@ -454,6 +482,9 @@ class ModelVersion(Base):
     and offline accuracy stay in MLflow; this is what the API needs to serve it."""
 
     __tablename__ = "model_versions"
+    # The phones' .tflite models only. The server's own scoring model isn't here: the
+    # score-hours job loads the version the MLModel registry's active.json names
+    # (app/scoring/bundle.py), so it is released and rolled back there.
     __table_args__ = (UniqueConstraint("family", "version"),)
 
     # Like "parkinsons-risk-demo-v2". Predictions and model statuses use the same id.
@@ -502,6 +533,8 @@ class ModelMetric(Base):
     holds no patient IDs, so it can stay after patient data is deleted."""
 
     __tablename__ = "model_metrics"
+    # No unique constraint: app/model_metrics.py compute_night and app/scoring/drift.py
+    # check_night each delete what they are about to write for the night, then add it again.
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
     night: Mapped[date] = mapped_column(Date, index=True)

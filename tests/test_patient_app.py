@@ -36,7 +36,12 @@ from app.watch import encode_chunk
 from app.wrist_features import FEATURE_NAMES, hour_features
 
 
+# The phone app's calls (app/routers/patient_app.py, all under /v1). Firebase is never called: sign_in
+# (tests/conftest.py) says which account is signed in, and the account is then linked to a patient with
+# the one-time code, as the app's first sign-in does. Most later calls need that link.
 def make_patient(db, conditions=None):
+    """A patient as the care team registers one, with its one-time code. Heart failure unless told
+    otherwise, so a test that needs the watch or the Parkinson's pack asks for it."""
     return create_patient_with_code(
         db,
         full_name="Test Patient",
@@ -67,6 +72,8 @@ def test_code_accepts_lowercase_and_spaces(client, db, sign_in, patient_user):
     assert response.status_code == 200
 
 
+# Enrolling clears the code's hash, so a sheet that is lost or photographed can't link a second account
+# to the same patient. The same 400 and message as a wrong code, so a guess learns nothing either way.
 def test_code_works_only_once(client, db, sign_in, patient_user, other_patient_user):
     _, code = make_patient(db)
     sign_in(patient_user)
@@ -98,6 +105,9 @@ def test_expired_code_rejected(client, db, sign_in, patient_user):
     assert response.status_code == 400
 
 
+# One Firebase account is one patient: every /v1/me call finds the patient from the account, so a second
+# link would make that ambiguous. 409, since the conflict is with the account, not the code. A care team
+# account can't enroll at all (next test), so a staff login never turns into a patient.
 def test_account_links_to_only_one_patient(client, db, sign_in, patient_user):
     _, first_code = make_patient(db)
     _, second_code = make_patient(db)
@@ -118,6 +128,8 @@ def test_staff_account_cannot_enroll(client, db, sign_in, nurse_user):
     assert response.status_code == 403
 
 
+# The two sign-in refusals every /v1/me call can give. 401: no Firebase token at all. 403: signed in, but the
+# account isn't linked to a patient yet, and the message tells them to enter the code from the sheet.
 def test_not_signed_in(client):
     response = client.post("/v1/me/push-token", json={"push_token": "test-phone-token-123"})
     assert response.status_code == 401
@@ -155,6 +167,8 @@ def test_care_plan_has_one_pack_per_condition(client, db, sign_in, patient_user)
     assert pack_ids == ["heart_failure", "hypertension"]
 
 
+# One movement task as the watch sends it. RecordingUpload has no patient_id, so the "P017" here is
+# dropped: the patient always comes from the sign-in, and a phone can't upload for someone else.
 WATCH_TASK = {
     "patient_id": "P017",
     "device": "watch",
@@ -232,6 +246,7 @@ def send_check_in(client, body=CHECK_IN):
 
 
 def enrolled_parkinsons_patient(client, db, sign_in, patient_user):
+    """A Parkinson's patient with patient_user signed in and linked to them, ready to send check-ins."""
     patient, code = make_patient(db, conditions=["parkinsons"])
     sign_in(patient_user)
     client.post("/v1/enroll", json={"code": code})
@@ -263,6 +278,10 @@ def test_response_without_an_hour_is_kept(client, db, sign_in, patient_user):
     assert (saved.period_start, saved.period_end) == (None, None)
 
 
+# Each case spoils one field of a good check-in, and each must be refused with nothing stored. The
+# period_start cases matter for the model metrics: a check-in is paired with a prediction by exact hour,
+# so 14:20 or even 14:00:03 would never match one. Nor can a check-in be about an hour that starts after
+# it was answered.
 @pytest.mark.parametrize("change", [
     {"condition": "hypertension"},  # not one of the patient's conditions
     {"answered_at": None},
@@ -284,6 +303,8 @@ def test_bad_response_rejected(client, db, sign_in, patient_user, change):
     assert db.scalars(select(QuestionnaireResponse)).all() == []
 
 
+# A phone may send its local time. 09:00 at -05:00 is 14:00 UTC, and it must be stored as that, or the
+# check-in would not meet the prediction for the 14:00 UTC hour.
 def test_hour_in_another_time_zone_is_read_as_utc(client, db, sign_in, patient_user):
     enrolled_parkinsons_patient(client, db, sign_in, patient_user)
 
@@ -293,6 +314,8 @@ def test_hour_in_another_time_zone_is_read_as_utc(client, db, sign_in, patient_u
     assert as_utc(saved.period_start) == datetime(2026, 11, 14, 14, tzinfo=UTC)
 
 
+# The heart failure pack's breathless question takes a number from 0 to 3. True is refused although
+# Python counts it as 1, and NaN is refused because the database's JSON columns can't store it.
 @pytest.mark.parametrize("answers, status_code", [
     ({"breathless": 2, "meds_taken": "Yes"}, 201),
     ({"breathless": 5}, 422),  # over the max
@@ -311,6 +334,8 @@ def test_number_answers_checked(client, db, sign_in, patient_user, answers, stat
     assert response.status_code == status_code
 
 
+# A check-in that sets off the Parkinson's pack's FALL_REPORTED rule (answers.fall == "Yes"). The server
+# runs the pack's rules on each new check-in and opens an alert for the care team when one fires.
 FALL = {**CHECK_IN, "answers": {"tremor": "Slight", "fall": "Yes"}}
 
 
@@ -335,6 +360,8 @@ def test_check_in_without_a_fall_opens_no_alert(client, db, sign_in, patient_use
     assert db.scalars(select(Alert)).all() == []
 
 
+# A phone that lost the answer sends the same check-in again with the same client_id. The second call
+# returns the first check-in and adds no alert, so one fall is one alert for the care team.
 def test_check_in_sent_twice_opens_one_alert(client, db, sign_in, patient_user):
     enrolled_parkinsons_patient(client, db, sign_in, patient_user)
 
@@ -344,6 +371,10 @@ def test_check_in_sent_twice_opens_one_alert(client, db, sign_in, patient_user):
     assert db.scalar(select(func.count()).select_from(Alert)) == 1
 
 
+# fired_rules reads one comparison, as the packs write their rules: with or without "answers.", against a
+# quoted text, yes or no, or a number. A skipped question never fires, nor does a number against yes or a
+# rule about a reading (glucose isn't an answer). The phone's evaluator also reads "and", but the server
+# doesn't parse it, so a rule written that way must never fire here rather than fire half-read.
 @pytest.mark.parametrize("when, answers, fires", [
     ('answers.fall == "Yes"', {"fall": "Yes"}, True),
     ('answers.fall == "Yes"', {"fall": "No"}, False),
@@ -408,6 +439,8 @@ def test_upload_doses_saves_time_taken(client, db, sign_in, patient_user):
     assert dose.patient_id == patient.id
 
 
+# Each medicine id must be on this patient's prescription, now or earlier. One that isn't refuses the
+# whole batch, so a phone can't log doses against another patient's medicine.
 def test_dose_for_someone_elses_medicine_rejected(client, db, sign_in, patient_user):
     enrolled_parkinsons_patient(client, db, sign_in, patient_user)
     other_patient, _ = make_patient(db, conditions=["parkinsons"])
@@ -434,6 +467,9 @@ def test_dev_token_signs_in_when_dev_auth_is_on(client, monkeypatch):
     assert "isn't linked" in response.json()["detail"]
 
 
+# With DEV_AUTH off, as in production, a "dev-" token is just a token and goes to Firebase like any other.
+# The stub stands in for Firebase refusing it, so the test shows the laptop shortcut can't sign anyone in
+# once dev_auth is off.
 def test_dev_token_refused_when_dev_auth_is_off(client, monkeypatch):
     monkeypatch.setattr(settings, "dev_auth", False)
 
@@ -451,6 +487,8 @@ def test_dev_token_refused_when_dev_auth_is_off(client, monkeypatch):
 
 
 def enrolled(client, db, sign_in, user, conditions=("parkinsons",)):
+    """A patient (Parkinson's unless told otherwise) linked to user, who is left signed in. Fails at once if
+    enrolling fails, and refreshes the patient so patient.enrollment shows the link."""
     patient, code = make_patient(db, conditions=list(conditions))
     sign_in(user)
     assert client.post("/v1/enroll", json={"code": code}).status_code == 200
@@ -531,6 +569,9 @@ def test_messages_after_an_id_oldest_first(client, db, sign_in, patient_user):
     assert newer["has_more"] is False
 
 
+# The phone pages through its thread with after, the newest id it has. 51 messages come after the first
+# one, so the page holds 50 and has_more tells the phone to ask again. Without after (a phone with no
+# messages yet) it gets the newest 50, still oldest first, rather than the oldest 50.
 def test_messages_come_50_at_a_time(client, db, sign_in, patient_user):
     patient = enrolled(client, db, sign_in, patient_user)
     rows = add_messages(db, patient, 52)
@@ -597,6 +638,8 @@ def test_lab_without_file_is_404(client, db, sign_in, patient_user):
     assert client.get(f"/v1/me/labs/lab_{lab.id}/file").status_code == 404
 
 
+# Lab ids are small numbers anyone could guess. Another patient's lab answers the same 404 as one that
+# doesn't exist, so guessing ids reveals neither the report nor that it is there.
 def test_someone_elses_lab_is_hidden(client, db, sign_in, patient_user):
     enrolled(client, db, sign_in, patient_user)
     other, _ = make_patient(db)
@@ -629,6 +672,8 @@ def test_request_created_then_listed(client, db, sign_in, patient_user):
     assert listed[0]["appointment_id"] is None
 
 
+# The phone retries a request whose answer it never got, with the same client_id. The retry answers 200
+# with the first request's id instead of 201, so the care team never sees the same request twice.
 def test_same_request_sent_twice_is_stored_once(client, db, sign_in, patient_user):
     enrolled(client, db, sign_in, patient_user)
 
@@ -694,6 +739,9 @@ def test_profile_only_takes_its_own_fields(client, db, sign_in, patient_user):
 # ---------- Stop sharing ----------
 
 
+# Stopping takes effect on the next call: the same account now gets 403 with the "has ended" message,
+# which is what tells the app to delete what it holds. The push token is cleared too, so the API can
+# no longer wake the phone.
 def test_stop_sharing_ends_monitoring(client, db, sign_in, patient_user):
     patient = enrolled(client, db, sign_in, patient_user)
     client.post("/v1/me/push-token", json={"push_token": "test-phone-token-123"})
@@ -724,6 +772,8 @@ def test_same_response_sent_twice_is_stored_once(client, db, sign_in, patient_us
     assert db.scalar(select(func.count(QuestionnaireResponse.id))) == 1
 
 
+# saved counts the doses in the call, not new rows: the retry has the same dose twice and says 2, while
+# the table still holds one row for that client_id.
 def test_same_dose_sent_twice_is_stored_once(client, db, sign_in, patient_user):
     patient = enrolled(client, db, sign_in, patient_user)
     medicine = add_medicine(db, patient)
@@ -741,6 +791,7 @@ def test_same_dose_sent_twice_is_stored_once(client, db, sign_in, patient_user):
 # ---- Logged doses: corrections, skipped, undone ------------------------------------------------
 
 def dose_id(medicine):
+    """One fixed client_id for this medicine's 08:00 dose on 2026-10-19, so a test can send that dose again."""
     return f"dose:1:{medicine.id}:2026-10-19:08:00"
 
 
@@ -789,6 +840,9 @@ def test_a_skipped_dose_is_kept_without_a_time_and_can_be_taken_after_all(client
     assert db.scalar(select(func.count(DoseEvent.id))) == 1
 
 
+# Taken, undone and taken again, all in one batch. The undo removes a row that was only added earlier in
+# the same call and never written, which upload_doses handles apart from a stored one. The result must
+# be one dose at 08:20, the last thing the patient said.
 def test_in_one_batch_the_last_word_wins(client, db, sign_in, patient_user):
     patient = enrolled(client, db, sign_in, patient_user)
     medicine = add_medicine(db, patient)
@@ -851,6 +905,8 @@ READINGS = [
 ]
 
 
+# A batch is checked item by item. The bad ones come back with their index and a code the phone can act
+# on, and the good ones are still stored: one unknown metric must not hold back a day of readings.
 def test_readings_saved_and_bad_ones_listed(client, db, sign_in, patient_user):
     patient = enrolled(client, db, sign_in, patient_user)
     batch = READINGS + [
@@ -876,6 +932,8 @@ def test_readings_saved_and_bad_ones_listed(client, db, sign_in, patient_user):
     assert glucose.time == datetime(2026, 11, 14, 13, 5, tzinfo=UTC)
 
 
+# A reading already stored counts as accepted, so a retried batch reports all 8 (one repeated inside the
+# batch) while the table keeps the first 7. To the phone, a retry reads the same as the first send.
 def test_same_readings_sent_twice_are_stored_once(client, db, sign_in, patient_user):
     enrolled(client, db, sign_in, patient_user)
 
@@ -931,6 +989,9 @@ def test_predictions_saved_once(client, db, sign_in, patient_user):
     assert saved.output == [0.11]
 
 
+# hour_start is what the nightly metrics pair with that hour's check-in. A prediction without it is still
+# stored, just never paired. source "phone" keeps these apart from the server's own scores of the same
+# hour, whose output the metrics read differently.
 def test_prediction_keeps_the_hour_it_scored(client, db, sign_in, patient_user):
     enrolled(client, db, sign_in, patient_user)
 
@@ -956,6 +1017,8 @@ def test_prediction_hour_must_be_on_the_hour(client, db, sign_in, patient_user):
     assert db.scalars(select(Prediction)).all() == []
 
 
+# Postgres JSON can't hold NaN or Infinity, so one such item would fail the commit for the whole batch.
+# has_bad_number catches it first and rejects just that item as BAD_NUMBER, for both batch uploads.
 @pytest.mark.parametrize("batch, good, bad", [
     ("readings", READINGS[6], {**READINGS[6], "client_id": "r8", "value": float("nan")}),
     ("predictions", PREDICTION, {**PREDICTION, "client_id": "p2", "inputs": [float("inf")] * 7}),
@@ -997,6 +1060,8 @@ def chunk_body(start_ms: int, xyz, rate_hz=100) -> dict:
 
 
 def watch_chunk(samples=600, start_ms=1761379200000, still=True):
+    """A small chunk (600 samples, 6 s at 100 Hz) for the upload checks. The wrist hour tests below
+    build their chunks from counts() instead, which can move like walking."""
     # Lying still: 1 g straight down on z
     xyz = [[0, 0, 4096] if still else [n % 50, -n % 30, 4096] for n in range(samples)]
     return chunk_body(start_ms, np.array(xyz))
@@ -1028,6 +1093,9 @@ def test_same_watch_chunk_sent_twice_is_stored_once(client, db, sign_in, patient
     assert db.scalar(select(func.count(WatchChunk.id))) == 1
 
 
+# Three ways an upload can be damaged, each refused: bytes that don't match the sha256, a sample count
+# that doesn't match the chunk's header, and bytes that aren't a chunk at all. The last one carries the
+# right sha256 for its bytes, so it gets past the hash and is refused by the CLA1 decoding itself.
 def test_watch_chunk_must_match_its_sha256_and_samples(client, db, sign_in, patient_user):
     enrolled(client, db, sign_in, patient_user)
     chunk = watch_chunk()
@@ -1054,6 +1122,9 @@ def test_watch_chunks_only_for_parkinsons(client, db, sign_in, patient_user):
 
 # ---------- Wrist hours ----------
 
+# There is no job for wrist hours: each chunk upload works out again every hour it touches
+# (app/wrist_hours.py). These tests send chunks around HOUR, a fixed UTC hour, and read back the hour rows.
+# Several set wrist_nonwear_minutes to 2 (60 by default), so a few still minutes are enough to mean not worn.
 HOUR = datetime(2026, 10, 25, 8, tzinfo=UTC)
 
 
@@ -1083,6 +1154,8 @@ def send(client, start_ms: int, kind="moving", seconds=60, rate_hz=100):
 
 
 def wrist_hours(db) -> dict:
+    """Every stored wrist hour by its start. expire_all first, since the API wrote the rows in its own
+    session and this one may still hold the values it read before."""
     db.expire_all()
     return {as_utc(hour.hour_start): hour for hour in db.scalars(select(WristHour))}
 
@@ -1101,6 +1174,9 @@ def test_hour_fills_in_as_chunks_arrive(client, db, sign_in, patient_user):
     assert (hour.worn, hour.worn_seconds, hour.wrist, hour.feature_spec_version) == (True, 240, "most_affected", 3)
 
 
+# Two chunks with three minutes between them. MLModel joins an hour's samples end to end and filters them
+# at once, so the server must do the same rather than work out each chunk and average. The features must
+# equal hour_features of the joined samples, and the three-minute hole counts as one gap.
 def test_hour_is_filtered_whole_as_mlmodel_does(client, db, sign_in, patient_user):
     enrolled(client, db, sign_in, patient_user)
 
@@ -1134,6 +1210,9 @@ def test_chunk_sent_twice_counts_once(client, db, sign_in, patient_user):
     assert (hour.chunk_count, hour.valid_seconds) == (1, 60)
 
 
+# Three still minutes, over the two-minute line, read as the watch lying off the wrist: no worn seconds,
+# though all 180 s were recorded. The next tests check stillness that must not count: a short still
+# spell such as sleep, and two still stretches with a gap between them.
 def test_long_stillness_means_not_worn(client, db, sign_in, patient_user, monkeypatch):
     monkeypatch.setattr(settings, "wrist_nonwear_minutes", 2)
     enrolled(client, db, sign_in, patient_user)
@@ -1157,6 +1236,9 @@ def test_short_stillness_like_sleep_stays_worn(client, db, sign_in, patient_user
     assert (hour.worn, hour.worn_seconds) == (True, 180)
 
 
+# One still minute from 07:59 is too short, so the 07:00 hour is worn at first. A second still minute
+# from 08:00 joins it into two, and that upload must go back and mark the 07:00 hour not worn as well as
+# the 08:00 one. A server that only reworked the hours a chunk covers would leave 07:00 wrong.
 def test_stillness_running_into_the_next_hour_updates_both(client, db, sign_in, patient_user, monkeypatch):
     monkeypatch.setattr(settings, "wrist_nonwear_minutes", 2)
     enrolled(client, db, sign_in, patient_user)
@@ -1171,6 +1253,8 @@ def test_stillness_running_into_the_next_hour_updates_both(client, db, sign_in, 
     assert (hours[before].worn, hours[HOUR].worn) == (False, False)
 
 
+# 70 s still, 20 s with no data, then 70 s still. A gap ends a still stretch, since no data isn't
+# stillness, so neither stretch reaches two minutes and the hour stays worn.
 def test_still_stretch_broken_by_a_gap_stays_worn(client, db, sign_in, patient_user, monkeypatch):
     monkeypatch.setattr(settings, "wrist_nonwear_minutes", 2)
     enrolled(client, db, sign_in, patient_user)
@@ -1190,6 +1274,8 @@ def test_hour_with_too_little_data_has_no_features(client, db, sign_in, patient_
     assert (hour.status, hour.valid_seconds, hour.move_mean) == ("insufficient_data", 30, None)
 
 
+# The features and their filters are fixed at 100 Hz, MLModel's rate. A 50 Hz chunk is kept but not used:
+# the hour is unsupported_rate with no valid seconds, rather than features worked out at the wrong rate.
 def test_hour_at_another_rate_is_not_worked_out(client, db, sign_in, patient_user):
     enrolled(client, db, sign_in, patient_user)
 
@@ -1199,6 +1285,9 @@ def test_hour_at_another_rate_is_not_worked_out(client, db, sign_in, patient_use
     assert (hour.status, hour.valid_seconds, hour.worn, hour.move_mean) == ("unsupported_rate", 0, None, None)
 
 
+# Only finished hours are sent: the hour in progress is still filling in. This test uses the real clock
+# because "finished" is measured from now. Without since the phone gets the last finished hour; with
+# since, every finished hour from then on, oldest first.
 def test_wrist_hours_gives_the_phone_finished_hours(client, db, sign_in, patient_user):
     enrolled(client, db, sign_in, patient_user)
     this_hour = datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
@@ -1259,6 +1348,8 @@ def test_parkinsons_patient_gets_the_demo_model(client, db, sign_in, patient_use
     assert model["size_bytes"] == len(file.content)
 
 
+# A phone whose new model fails its test cases goes back to the one before, so that file must still be
+# downloadable. A model that isn't one of this patient's answers 404.
 def test_rollout_keeps_the_previous_model_downloadable(client, db, sign_in, patient_user, demo_models):
     patient = enrolled(client, db, sign_in, patient_user)
     patient.enrollment.model_id = "parkinsons-risk-demo-v2"
@@ -1293,6 +1384,9 @@ def test_canary_patient_gets_it_and_can_go_back(client, db, sign_in, patient_use
     assert after_rollback["model_id"] == "parkinsons-risk-demo-v1"
 
 
+# rollout_bucket hashes the model id and patient id, so the split needs no stored state. Asking twice
+# gives the same patients, raising 10% to 20% keeps everyone already on the canary, and over 2000
+# patients 10% lands between 7% and 13%.
 def test_canary_share_is_the_same_patients_every_time():
     patients = [UUID(int=n) for n in range(2000)]
 
@@ -1316,6 +1410,8 @@ def test_retired_model_is_not_offered(client, db, sign_in, patient_user, demo_mo
     assert model["model_id"] == "parkinsons-risk-demo-v2"
 
 
+# scripts/seed_models.py may be run again on a database in use. A model already registered must keep its
+# rollout, or a rerun would quietly end a canary and put v2 back to candidate.
 def test_registering_a_model_again_keeps_its_rollout(db, demo_models):
     set_rollout(db, "parkinsons-risk-demo-v2", "canary", 10)
 
@@ -1350,6 +1446,8 @@ def test_model_without_a_file_is_not_registered(db, tmp_path, monkeypatch):
     assert db.get(ModelVersion, entry["model_id"]) is None
 
 
+# What the phone did with a model: here it refused v2 because a test case failed. These rows are what the
+# nightly metrics count as status_<status> for each model.
 def test_model_status_saved(client, db, sign_in, patient_user):
     patient = enrolled(client, db, sign_in, patient_user)
 

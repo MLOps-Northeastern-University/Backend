@@ -63,6 +63,9 @@ router = APIRouter(prefix="/dev", tags=["Dev tools"], include_in_schema=False)
 # keeps only a scrambled copy, so this is the only place to read them back.
 codes: dict[UUID, str] = {}
 
+# How many of the newest rows each From the phone table shows, and the choices the
+# forms offer. The message types are the care team's; a patient's own messages come
+# from the app as type patient.
 ROWS = 20
 MESSAGE_TYPES = ["review", "nudge", "checkin_request", "appointment", "lab_result", "request_update"]
 REQUEST_STATUSES = ["scheduled", "called_back", "closed", "open"]
@@ -82,6 +85,8 @@ async def read_form(request: Request) -> dict:
     content_type = request.headers.get("content-type", "")
 
     if content_type.startswith("multipart/form-data"):
+        # Multipart form data is MIME, so the email parser can read it once the
+        # Content-Type header, with its boundary, is put in front of the body
         message = email.parser.BytesParser(policy=email.policy.HTTP).parsebytes(
             b"Content-Type: " + content_type.encode() + b"\r\n\r\n" + body
         )
@@ -97,11 +102,13 @@ async def read_form(request: Request) -> dict:
                 fields[name] = payload.decode("utf-8").strip()
         return fields
 
+    # A field sent more than once (the conditions checkboxes) comes back as a list
     parsed = parse_qs(body.decode("utf-8"), keep_blank_values=True)
     return {name: values[-1].strip() if len(values) == 1 else values for name, values in parsed.items()}
 
 
 def text(form: dict, name: str) -> str | None:
+    """A form field as text, or None when it is missing, empty, a list or a file."""
     value = form.get(name)
     return value or None if isinstance(value, str) else None
 
@@ -114,6 +121,9 @@ def local_time(value: str | None) -> datetime | None:
 
 
 def back(patient_id=None, note: str | None = None) -> RedirectResponse:
+    """Back to the page after a form, with the patient still chosen and a note to show
+    once. 303, so the browser loads the page with GET and a reload never posts the form
+    again."""
     query = {}
     if patient_id:
         query["p"] = str(patient_id)
@@ -123,6 +133,7 @@ def back(patient_id=None, note: str | None = None) -> RedirectResponse:
 
 
 def find_patient(db: Session, form: dict) -> Patient:
+    """The patient the form's hidden patient_id names, or 404."""
     try:
         patient = db.get(Patient, UUID(text(form, "patient_id") or ""))
     except ValueError:
@@ -137,10 +148,13 @@ def find_patient(db: Session, form: dict) -> Patient:
 
 @router.post("/patients")
 async def create_patient(request: Request, db: Session = Depends(get_db)):
+    """Make a patient and their one-time code, as the care portal does at discharge.
+    The code is kept in codes, so the Patients table can show it until it is used."""
     form = await read_form(request)
     conditions = form.get("conditions") or []
     if isinstance(conditions, str):
         conditions = [conditions]
+    # Through the portal's own request shape, so the form is held to the same rules
     try:
         body = CreatePatientRequest(
             full_name=text(form, "full_name") or "",
@@ -180,6 +194,9 @@ async def set_care_team(request: Request, db: Session = Depends(get_db)):
         }
     ]
     db.commit()
+    # Here and in the other forms that change what the phone shows: after the commit, a
+    # push wakes the phone when PUSH_ENABLED is on and it has a token; otherwise the
+    # phone sees the change at its next sync
     notify(db, patient.id, "care_plan_changed")
     return back(patient.id, "Care team saved.")
 
@@ -223,6 +240,8 @@ async def cancel_appointment(request: Request, db: Session = Depends(get_db)):
 
 @router.post("/messages")
 async def send_message(request: Request, db: Session = Depends(get_db)):
+    """A care team message. A checkin_request, or the box ticked, adds the action
+    {"open": "checkin"}, which makes the app open a check-in."""
     form = await read_form(request)
     patient = find_patient(db, form)
     kind = text(form, "type") if text(form, "type") in MESSAGE_TYPES else "review"
@@ -245,6 +264,8 @@ async def add_lab(request: Request, db: Session = Depends(get_db)):
     form = await read_form(request)
     patient = find_patient(db, form)
     file = form.get("file") if isinstance(form.get("file"), bytes) else None
+    # A PDF starts with %PDF. Anything else is refused, since the phone is served the
+    # file as application/pdf (GET /v1/me/labs/{id}/file).
     if file is not None and not file.startswith(b"%PDF"):
         return back(patient.id, "Not added: the file isn't a PDF.")
     value = text(form, "value")
@@ -288,6 +309,8 @@ async def change_prescription(request: Request, db: Session = Depends(get_db)):
         medicines = parse_medicines(text(form, "medicines") or "")
     except (ValidationError, ValueError) as error:
         return back(patient.id, f"Not changed: {error}".splitlines()[0])
+    # The care team's doctor stands in as the prescriber. replace_prescription ends the old
+    # rows and gives every medicine a new id; doses already logged keep naming the old ones.
     team = patient.enrollment.care_team or [{}]
     replace_prescription(db, patient.id, medicines, prescribed_by=team[0].get("doctor") or "dev")
     notify(db, patient.id, "care_plan_changed")
@@ -296,6 +319,8 @@ async def change_prescription(request: Request, db: Session = Depends(get_db)):
 
 @router.post("/requests/answer")
 async def answer_request(request: Request, db: Session = Depends(get_db)):
+    """Answer a patient's request as the care team would: set its status and note,
+    book a 30-minute visit when it is scheduled, and send a request_update message."""
     form = await read_form(request)
     patient = find_patient(db, form)
     row = db.get(PatientRequest, parse_public_id("req", text(form, "request_id")) or 0)
@@ -344,6 +369,8 @@ async def answer_request(request: Request, db: Session = Depends(get_db)):
 async def set_watch_settings(request: Request, db: Session = Depends(get_db)):
     form = await read_form(request)
     patient = find_patient(db, form)
+    # The whole object is replaced, a blank field taking the default. The app reads it
+    # from the care plan's settings.watch, which only Parkinson's patients get.
     patient.enrollment.watch_settings = {
         "rate_hz": int(text(form, "rate_hz") or DEFAULT_WATCH_SETTINGS["rate_hz"]),
         "chunk_minutes": int(text(form, "chunk_minutes") or DEFAULT_WATCH_SETTINGS["chunk_minutes"]),
@@ -367,6 +394,9 @@ async def choose_model(request: Request, db: Session = Depends(get_db)):
         return back(patient.id, "No such model.")
     current = assigned_model(db, enrollment)
     current_id = current.model_id if current else None
+    # The one being left becomes previous_model_id, which the phone may still download
+    # to go back. The choice overrides the rollout for this patient from then on: none
+    # is stored as "", and nothing here puts the patient back on the rollout.
     if chosen != (current_id or ""):
         enrollment.previous_model_id = current_id
         enrollment.model_id = chosen
@@ -376,6 +406,8 @@ async def choose_model(request: Request, db: Session = Depends(get_db)):
 
 @router.post("/end")
 async def end(request: Request, db: Session = Depends(get_db)):
+    """End monitoring as the care team would. Unlike the portal's end-monitoring, no
+    enrollment_ended push is sent, so the phone finds out at its next call (403)."""
     form = await read_form(request)
     patient = find_patient(db, form)
     if patient.enrollment.status == "ended":
@@ -396,6 +428,7 @@ def when(moment: datetime | None) -> str:
 
 
 def ago(moment: datetime | None) -> str:
+    """How long ago, short: seconds, then minutes, then the time itself from 90 minutes on."""
     if moment is None:
         return "nothing yet"
     seconds = int((datetime.now(UTC) - as_utc(moment)).total_seconds())
@@ -407,6 +440,8 @@ def ago(moment: datetime | None) -> str:
 
 
 def table(title: str, headers: list[str], rows: list[list], empty: str = "Nothing yet.") -> str:
+    """One titled HTML table. The cells go in as HTML, so a link or a badge works, which
+    means callers must escape anything that came from a phone or a form (with e)."""
     head = "".join(f"<th>{escape(h)}</th>" for h in headers)
     if not rows:
         body = f'<tr><td colspan="{len(headers)}" class="muted">{escape(empty)}</td></tr>'
@@ -429,6 +464,8 @@ def short_json(value, limit: int = 160) -> str:
 
 
 def newest_received(db: Session, patient_id: UUID) -> datetime | None:
+    """When the patient's phone last sent anything, over every kind of upload, for the
+    Patients table. Requests have no received_at, so their created_at stands in."""
     times = [
         db.scalar(select(func.max(model.received_at)).where(model.patient_id == patient_id))
         for model in (Reading, QuestionnaireResponse, DoseEvent, Prediction, WatchChunk, ProfileChange, Recording)
@@ -452,6 +489,8 @@ def patient_options(patients: list[Patient], selected: Patient | None) -> str:
 
 @router.get("", response_class=HTMLResponse)
 def page(p: str | None = None, note: str | None = None, db: Session = Depends(get_db)):
+    """The whole page, built anew on every load (with refresh on, every 3 s). The
+    patient in ?p= is shown, else the newest active one, else the newest of all."""
     patients = db.scalars(select(Patient).join(Patient.enrollment).order_by(Patient.created_at.desc())).all()
 
     selected = None
@@ -613,6 +652,8 @@ def model_metrics_table(db: Session) -> str:
 
 
 def to_phone_forms(db: Session, patient: Patient) -> str:
+    """The To the phone forms for one patient, each filled in with what is set now, or
+    a sample value, and posting to the routes above with the patient's id hidden in it."""
     pid = patient.id
     hidden = f'<input type="hidden" name="patient_id" value="{pid}">'
     enrollment = patient.enrollment
@@ -778,6 +819,9 @@ def to_phone_forms(db: Session, patient: Patient) -> str:
     </div>"""
 
 
+# CREATE_FORM and PAGE are str.format templates, so the braces in their CSS and
+# script are doubled to come out as single ones. What goes into them is HTML
+# already: text from a phone or a form is escaped before it gets there.
 CREATE_FORM = """
 <form method="post" action="/dev/patients" class="card">
   <h4>Create a patient</h4>
