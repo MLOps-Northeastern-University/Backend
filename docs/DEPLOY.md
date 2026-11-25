@@ -35,7 +35,35 @@ terraform apply
 | `backend.tf` | The `mednova` database and user, the two secrets, and the two accounts the Backend runs as. `backend-api` connects to the database and reads the secrets. `backend-scoring` also reads the model registry and harnet10's weights, and writes the drift reports, but can't reach the licensed data in the training-data bucket |
 | `ci_access.tf` | GitHub's sign-in for this repository, and the `backend-deploy` account the workflow runs as (below) |
 
-Still to come: the service and the jobs with their settings, public access to the API, the schedules, and the API's Firebase roles. If the Firebase project is a different Google Cloud project, `backend-api` gets **Firebase Authentication Admin** and **Firebase Cloud Messaging Admin** there.
+Still to come: the service and the jobs with their settings, public access to the API, the schedules, and the API's Firebase roles (below).
+
+### Firebase is in its own project
+
+Sign-in and pushes are in the Firebase project `mednova-dhruv`, not in `team17-mlops-neu`. On Cloud Run there's no key file, so Firebase would take the service's own project and refuse every sign-in. Two things fix that:
+
+1. The `api` service's environment names the project, and the web app's key, which emails new staff their password link. Neither is secret:
+
+   | Variable | Value |
+   |---|---|
+   | `FIREBASE_PROJECT_ID` | `mednova-dhruv` |
+   | `FIREBASE_WEB_API_KEY` | the web app's key (Firebase console, Project settings, Your apps), as in Careportal's `VITE_FIREBASE_API_KEY` |
+
+2. Three roles in `mednova-dhruv`, once, by an owner of that project (Terraform here signs in to `team17-mlops-neu` only):
+
+   | Account | Role | Why |
+   |---|---|---|
+   | `backend-api` | `roles/firebaseauth.admin` | makes and changes staff accounts |
+   | `backend-api` | `roles/firebasecloudmessaging.admin` | sends the pushes |
+   | `backend-scoring` | `roles/firebasecloudmessaging.admin` | `end-and-purge` tells the phone monitoring ended |
+
+   ```bash
+   SA=iam.gserviceaccount.com
+   gcloud projects add-iam-policy-binding mednova-dhruv --member="serviceAccount:backend-api@team17-mlops-neu.$SA" --role=roles/firebaseauth.admin
+   gcloud projects add-iam-policy-binding mednova-dhruv --member="serviceAccount:backend-api@team17-mlops-neu.$SA" --role=roles/firebasecloudmessaging.admin
+   gcloud projects add-iam-policy-binding mednova-dhruv --member="serviceAccount:backend-scoring@team17-mlops-neu.$SA" --role=roles/firebasecloudmessaging.admin
+   ```
+
+   Checking a sign-in needs no role, only the right project. The `end-and-purge` job also needs `FIREBASE_PROJECT_ID` and `PUSH_ENABLED=true` in its environment, like `api`.
 
 ## 3. Secrets
 
@@ -46,7 +74,7 @@ Terraform generates both and keeps them in Secret Manager. Neither is ever in co
 | `backend-database-url` | `DATABASE_URL` | The database URL, through the Cloud SQL socket |
 | `backend-secret-key` | `SECRET_KEY` | Scrambles the one-time codes. Changing it makes codes already printed stop working, so it is never replaced |
 
-`FIREBASE_WEB_API_KEY` is still to add.
+`FIREBASE_PROJECT_ID` and `FIREBASE_WEB_API_KEY` are plain environment variables, not secrets (section 2).
 
 ## 4. GitHub signs in without a key
 

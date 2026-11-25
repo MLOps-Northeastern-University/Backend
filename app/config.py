@@ -18,7 +18,13 @@ class Settings(BaseSettings):
     # where the service's own Google identity is used instead.
     firebase_credentials: str | None = None
 
-    # Only used by scripts/get_firebase_token.py for testing.
+    # The Firebase project that signs patients and staff in and sends the pushes. Needed on
+    # Cloud Run, where Firebase would otherwise take the service's own project (team17-mlops-neu,
+    # which has no Firebase) and refuse every sign-in. A key file names its project already.
+    firebase_project_id: str | None = None
+
+    # The Firebase web app's API key (not secret: Careportal's page has it too). Emails a new staff
+    # member the link to choose a password (app/staff_directory.py); the test scripts sign in with it.
     firebase_web_api_key: str | None = None
 
     # The clinic the app's Get help and Care tab show: its name, the number to call, and when
