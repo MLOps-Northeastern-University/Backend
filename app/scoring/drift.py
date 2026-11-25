@@ -17,6 +17,12 @@ Then a report goes to settings.drift_reports (<model>-<night>.json), once. MLMod
 workflow turns it into a GitHub issue: close it within 24 hours to reject the retrain; if it's
 still open, the workflow starts the retrain (at most one a week). The Backend holds no GitHub
 credential: it only writes the report.
+
+The 7 hourly wrist features are checked too, but only shown, never acted on (check_features): the
+bundle's stats.json has each feature's mean and spread in training, so each night's worn hours
+get shift_<feature>, how many training standard deviations their mean has moved. It's a hint that
+the watch data changed (a new watch, a firmware update), not a reason to retrain: the models
+don't read these 7 numbers any more.
 """
 
 import json
@@ -29,13 +35,16 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.model_metrics import MIN_DRIFT_VALUES, MIN_PATIENTS, psi
-from app.models import ModelMetric, Prediction
+from app.models import ModelMetric, Prediction, WristHour
+from app.phone_models import WRIST_FEATURES
 
 logger = logging.getLogger("mednova.scoring")
 
 METRIC = "psi_p_off"
 PSI_LIMIT = 0.25
 MIN_NIGHTS = 3
+# How far a feature's mean may move, in training standard deviations, before the shift is worth a look
+SHIFT_LOOK = 0.5
 
 
 def reference_stats(stats: dict) -> dict | None:
@@ -124,3 +133,35 @@ def check(db: Session, released, night: date) -> dict:
     report = write_report(released, night, nights) if nights else None
     return {"psi": None if metric is None else metric.value, "hours": 0 if metric is None else metric.count,
             "report": report}
+
+
+def check_features(db: Session, released, night: date) -> list[ModelMetric]:
+    """Work out and store the night's shift_<feature> for each wrist feature the bundle has training
+    statistics for (replacing earlier ones). Shown on the dashboard, never a reason to retrain.
+
+    Over the worn hours of the night with their features (status ok), from at least MIN_PATIENTS
+    patients and MIN_DRIFT_VALUES hours, or the row has its count but no value."""
+    trained = (released.stats or {}).get("features") or {}
+    start = datetime.combine(night, time(), UTC)
+    hours = db.scalars(select(WristHour).where(
+        WristHour.hour_start >= start, WristHour.hour_start < start + timedelta(days=1),
+        WristHour.status == "ok", WristHour.worn.is_(True))).all()
+    patients = len({h.patient_id for h in hours})
+    enough = len(hours) >= MIN_DRIFT_VALUES and patients >= MIN_PATIENTS
+    rows = []
+    for name in WRIST_FEATURES:
+        reference = trained.get(name)
+        values = np.array([getattr(h, name) for h in hours if getattr(h, name) is not None], dtype=float)
+        if not reference or not reference.get("std") or len(values) == 0:
+            continue
+        rows.append(ModelMetric(
+            night=night, model_id=released.model_id, name=f"shift_{name}", slice="all", count=len(values),
+            value=float((values.mean() - reference["mean"]) / reference["std"]) if enough else None,
+            details={"patients": patients, "look_at": SHIFT_LOOK, "mean": float(values.mean()),
+                     "training_mean": reference["mean"], "training_std": reference["std"]}))
+    db.execute(delete(ModelMetric).where(
+        ModelMetric.night == night, ModelMetric.model_id == released.model_id,
+        ModelMetric.name.in_([f"shift_{n}" for n in WRIST_FEATURES])))
+    db.add_all(rows)
+    db.commit()
+    return rows

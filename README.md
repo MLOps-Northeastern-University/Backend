@@ -300,6 +300,8 @@ Each hour is scored with the 7 days before it (the patient baseline compares the
 
 **Drift.** Each night, the P(OFF) the server gave every worn hour is compared with how often the model said each P(OFF) band in training (the bundle's `stats.json` `prediction_reference`), as a PSI, stored as the night's `psi_p_off`. Over 0.25 for 3 nights in a row, each with 5+ patients and 200+ hours, a report goes to `DRIFT_REPORTS`; MLModel's drift workflow opens a GitHub issue from it, and retrains if nobody closes it within 24 hours. The Backend holds no GitHub credential.
 
+The 7 wrist features are checked too, shown and never acted on: `check_drift` stores `shift_<feature>` for the released model, how many training standard deviations the mean of the night's worn hours (5+ patients, 200+ hours) has moved from the bundle's `stats.json` `features`, and prints any over 0.5. A shift hints that the watch data changed (a new watch, a firmware update); the models don't read these 7 numbers, so it never starts a retrain.
+
 | Setting | Default | What |
 |---|---|---|
 | `MLMODEL_DIR` | `../MLModel` | the MLModel checkout (`/opt/mlmodel` in the image) |
