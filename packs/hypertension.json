@@ -1,0 +1,17 @@
+{
+  "id": "hypertension",
+  "version": 2,
+  "name": "Hypertension",
+  "metrics": ["systolic_bp", "diastolic_bp", "resting_heart_rate", "steps", "sleep_minutes"],
+  "questionnaire": {
+    "ask": "daily 20:00",
+    "questions": [
+      { "id": "headache", "type": "choice", "options": ["No", "Yes"], "text": "Have you had a bad headache today?" },
+      { "id": "meds_taken", "type": "choice", "options": ["No", "Yes"], "text": "Did you take your blood pressure medicine today?" }
+    ]
+  },
+  "safety_rules": [
+    { "id": "BP_VERY_HIGH", "when": "systolic_bp > 180", "show": "call_care_team" }
+  ],
+  "model": "hypertension-risk"
+}

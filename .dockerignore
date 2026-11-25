@@ -1,0 +1,12 @@
+.venv/
+.env
+firebase-service-account.json
+__pycache__/
+.git/
+.github/
+# The dev tools stay out; the scoring jobs, which run from the image, go in.
+scripts/*
+!scripts/score_hours.py
+!scripts/check_drift.py
+!scripts/compute_model_metrics.py
+!scripts/end_and_purge.py

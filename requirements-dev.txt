@@ -1,0 +1,3 @@
+# Tools for testing and checking code. Not needed to run the API.
+pytest>=8
+httpx>=0.27

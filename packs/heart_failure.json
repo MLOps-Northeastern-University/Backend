@@ -1,0 +1,18 @@
+{
+  "id": "heart_failure",
+  "version": 2,
+  "name": "Heart failure",
+  "metrics": ["resting_heart_rate", "steps", "sleep_minutes", "oxygen_saturation", "weight_kg"],
+  "questionnaire": {
+    "ask": "daily 20:00",
+    "questions": [
+      { "id": "breathless", "type": "number", "min": 0, "max": 3, "text": "How breathless have you felt today? 0 is not at all, 3 is very." },
+      { "id": "ankle_swelling", "type": "choice", "options": ["No", "Yes"], "text": "Are your ankles or legs more swollen than usual?" },
+      { "id": "meds_taken", "type": "choice", "options": ["No", "Yes"], "text": "Did you take all your heart medicines today?" }
+    ]
+  },
+  "safety_rules": [
+    { "id": "WEIGHT_GAIN_FAST", "when": "weight_gain_kg_3d > 2", "show": "call_care_team" }
+  ],
+  "model": "heart_failure-risk"
+}

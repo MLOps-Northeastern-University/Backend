@@ -27,6 +27,11 @@ _Owner: TBD · Decide by: TBD_
 **Decision:** _TBD_
 **Why:** —
 
+_Recorded 2026-11-21 from what is built · Owner: (fill in)_
+
+**Decision:** FastAPI (Python), with Pydantic for the API's shapes and SQLAlchemy 2 for the database.
+**Why:** Same language as MLModel, so the server scores with the pipelines' own code (decision 4). The OpenAPI spec it generates is the contract Careportal's types are generated from.
+
 ## 2. Database
 
 _Owner: TBD · Decide by: TBD_
@@ -41,6 +46,11 @@ _Owner: TBD · Decide by: TBD_
 **Decision:** _TBD_
 **Why:** —
 
+_Recorded 2026-11-21 from what is built · Owner: (fill in)_
+
+**Decision:** PostgreSQL 16 (Cloud SQL when deployed), one database for app data and the watch's chunks and hourly features. Schema changes through Alembic migrations (`migrations/`).
+**Why:** The data is relational (patients, enrollments, prescriptions, visits) and the time-series is small per patient: about 6 chunks and one wrist hour per patient-hour, indexed by patient and hour. Moving chunk bytes to Cloud Storage later changes only where they're kept.
+
 ## 3. How watch data comes in
 
 _Owner: TBD · Decide by: TBD_
@@ -53,6 +63,11 @@ _Owner: TBD · Decide by: TBD_
 
 **Decision:** _TBD_
 **Why:** —
+
+_Recorded 2026-11-21 from what is built · Owner: (fill in)_
+
+**Decision:** The app uploads straight to the API: one ten-minute chunk per call (`POST /v1/me/watch-chunks`), checked against its sha256, and each upload updates the hours it covers.
+**Why:** Uploads are small and spread out (one chunk per patient every ten minutes), so no queue is needed. The app keeps an outbox and retries, and every upload carries a `client_id`, so a repeated send is stored once.
 
 ## 4. Model serving
 
@@ -67,6 +82,11 @@ _Owner: TBD · Decide by: TBD_
 **Decision:** _TBD_
 **Why:** —
 
+_Decided · Owner: Sam Selvaraj · Date: 2026-11-18_
+
+**Decision:** The model runs inside the Backend, as scoring jobs from the API's own image (`app/scoring/`; `scripts/score_hours.py` hourly, `scripts/check_drift.py` nightly), not in the request path. It scores with the version the MLModel registry's `active.json` names, fetched and checked against its manifest, with the MLModel pipelines' own code from the MLModel checkout in the image.
+**Why:** One service to deploy. Releases and rollbacks are the registry's: switching `active.json` changes the model the next run uses, with no Backend deploy. Running the pipelines' own code means live data is cut and scored exactly as in training, and any model family fits. Scoring is cheap on CPU (about 1.5 s for an hour of one patient's watch data).
+
 ## 5. Authentication
 
 _Owner: TBD · Decide by: TBD_
@@ -80,19 +100,27 @@ _Owner: TBD · Decide by: TBD_
 **Decision:** _TBD_
 **Why:** —
 
+_Recorded 2026-11-21 from what is built · Owner: (fill in)_
+
+**Decision:** Firebase Authentication for patients (Google or email) and staff (hospital email and password). Roles (nurse, doctor, admin) are Firebase custom claims, and the `staff` table, once an admin has changed an account, wins over the token.
+**Why:** Ready-made sign-in for Android and the web, a free tier, and the same project sends the pushes. The `staff` table makes a role change or turning an account off take effect at once instead of when the token runs out.
+
 ## 6. Deploy target on GCP (all repos)
 
-_Owner: TBD · Decide by: TBD_
+_Decided · Owner: Shaikh Basim · Date: 2026-11-21_
 
 | Option | Good | Bad |
 |---|---|---|
 | Cloud Run | Simple. Scales to zero. Cheap. | Not Kubernetes, which the syllabus lists |
 | GKE Autopilot | Kubernetes, matching the syllabus | More setup and upkeep |
 
-Ask the TA whether Cloud Run counts for the Deployment grade before deciding.
+**Decision:** Cloud Run, in `team17-mlops-neu` (`us-central1`). The API is a Cloud Run service (`api`); the scoring (§4) runs as Cloud Run jobs from the same image (`score-hours` hourly, `check-drift` nightly), started by Cloud Scheduler; the database is Cloud SQL `mednova-db`. All of it is Terraform in MLModel's `infra/`, next to the hosted MLflow, which already runs on Cloud Run.
+**Why:** The TA confirmed Cloud Run counts for the Deployment grade. It runs the same container we test locally, scales to zero so idle time is free, and has jobs for work that runs on a schedule rather than per request, which is how scoring runs. MLflow already runs there, so the setup (Cloud SQL, Secret Manager, Workload Identity Federation) is one the team has built before. GKE would add a cluster to set up and keep running, for no gain at our size.
 
-**Decision:** _TBD_
-**Why:** —
+_Recorded 2026-11-21 from what is built · Owner: (fill in)_
+
+**Decision:** Cloud Run: the API as a service, and the scoring, metrics, drift and data deletion jobs as Cloud Run jobs started by Cloud Scheduler (`.github/workflows/deploy.yml`, `docs/DEPLOY.md`). **Still to confirm with the TA** that Cloud Run counts for the Deployment grade.
+**Why:** Simple, scales to zero, and jobs run from the same image as the API. If the TA requires Kubernetes, the same image runs on GKE Autopilot; only the deploy workflow changes.
 
 ## 7. CI checks
 
