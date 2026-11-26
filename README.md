@@ -310,6 +310,49 @@ The 7 wrist features are checked too, shown and never acted on: `check_drift` st
 | `SCORING_CACHE_DIR` | `.scoring-cache` | the bundle, harnet10 and its feature cache on this machine |
 | `DRIFT_REPORTS` | `gs://team17-mlops-neu-training-data/drift` | where a drift report goes |
 
+## Deployment
+
+The Backend runs on Google Cloud, in project `team17-mlops-neu`, region `us-central1`. Everything there is Terraform in MLModel's [infra/](https://github.com/MLOps-Northeastern-University/MLModel/tree/dev/infra); this repo's [deploy workflow](.github/workflows/deploy.yml) only swaps the image. The details, Firebase and the secrets are in [docs/DEPLOY.md](docs/DEPLOY.md).
+
+| What | Where |
+|---|---|
+| The API | Cloud Run service `api`, as `backend-api`; it scales to zero |
+| Scoring and the nightly jobs | Cloud Run jobs from the same image, as `backend-scoring`: `score-hours` every hour at :20, then `model-metrics`, `check-drift` and `end-and-purge` each night, started by Cloud Scheduler; `migrate` before each deploy |
+| The database | Cloud SQL `mednova-db`, database `mednova` |
+| The model | MLModel's registry, `gs://team17-mlops-neu-models`, whose `active.json` names the version the jobs score with |
+| Images | Artifact Registry `ml/api:<commit>` |
+| Monitoring | The "MedNOVA Backend" dashboard, an uptime check on `/health`, and alerts that email the team (MLModel `infra/monitoring.tf`) |
+| Sign-in and pushes | Firebase, in its own project `mednova-dhruv` |
+
+**Set up**, on a new machine or in a new project. Clone MLModel and this repo side by side, then from MLModel:
+
+```bash
+infra/bootstrap.sh --check   # changes nothing: what's set up, and what's left
+infra/bootstrap.sh           # sets up whatever's missing
+```
+
+It makes Terraform's state bucket, the first image, both Terraform folders and the tables, then marks each step done by hand (harnet10's weights, the alert and Firebase secrets, the GitHub settings in both repos) `ok` or `TODO`. On the team's project, `--check` shows `No changes` for both Terraform folders and an answer from `/health`. For another project: `PROJECT_ID=<project> COMPUTE_PROJECT=<project> infra/bootstrap.sh`.
+
+**Deploy** by merging into `main`. The deploy workflow builds `ml/api:<commit>`, runs `migrate`, moves the API and the jobs to the new image, checks `/health`, and emails the team "Deployed" or "Deploy failed". Settings (environment variables, sizes, schedules) are changed in MLModel's `infra/` and applied with `terraform apply`.
+
+**Check it works:**
+
+- `curl "$(terraform -chdir=infra output -raw BACKEND_API_URL)/health"` from MLModel answers `{"status":"ok"}`. Not `/healthz`: on Cloud Run, Google's front end answers that path itself, with a 404.
+- A scored hour: `score-hours`' log ends with `Done: <n> hours for <m> patients.`
+
+**Logs**, in Logs Explorer for `team17-mlops-neu`:
+
+| What | Query |
+|---|---|
+| The API's errors | `resource.type="cloud_run_revision" resource.labels.service_name="api" severity>=ERROR` |
+| A job's runs | `resource.type="cloud_run_job" resource.labels.job_name="score-hours"`, or another job's name |
+| A drift report | `resource.type="cloud_run_job" resource.labels.job_name="check-drift" textPayload:"Drift"` |
+
+**Roll back:**
+
+- **The scoring model:** from MLModel's `Model_Pipeline/`, `MODEL_REGISTRY=gs://team17-mlops-neu-models python -m model_pipeline.steps.register rollback`. The version before the active one becomes active, and the next `score-hours` scores with it. With the five alert settings in the environment, the team gets a "Rolled back" email.
+- **The API, the jobs or a migration:** [docs/DEPLOY.md, "Rolling back"](docs/DEPLOY.md#rolling-back).
+
 ## API
 
 The API spec is generated from the code and is the contract the app and portal are built against. Change it only through a reviewed PR. While the API runs, the full spec is at `/docs`.
@@ -414,6 +457,7 @@ Newest first. One row per merged PR.
 
 | Date | Who | What changed | PR |
 |---|---|---|---|
+| 2026-11-25 | Shaikh Basim | A **Deployment** section in this README: what runs where on Google Cloud, setting it up with MLModel's `infra/bootstrap.sh`, deploying, checking it works, the log queries, and rolling back | (this PR) |
 | 2026-11-23 | Shaikh Basim | `GET /health` next to `/healthz`, and the deploy workflow checks it: on Cloud Run, Google's front end answers `/healthz` itself with a 404, so every deploy would have been reported as failed. Comments and docstrings through the app, scripts, tests and the deploy workflow on why things are as they are | (this PR) |
 | 2026-11-23 | Shaikh Basim | The deploy workflow on the Terraform setup: it signs in as `backend-deploy` through the repository's variables, builds the image with a pinned MLModel commit, then only swaps the image of the `api` service, the `migrate` job and the four scheduled jobs (their settings are Terraform in MLModel's `infra/`), and emails the result. `docs/DEPLOY.md` rewritten to match | (this PR) |
 | 2026-11-23 | Sam Selvaraj | Appointments for Careportal's Appointments tab: the requests queue, booking with a day's free slots and no double booking, moving and cancelling, the list of doctors. Messages both ways (`POST /v1/me/messages`); doses taken or skipped, correctable, only taken ones counted; the clinic's name, phone and hours and the registering doctor in the care plan; PATCH also corrects the name, phone and monitoring days. `dev` merged in: Tejaswini's pushes, PATCH and care routes kept, with migration `eea5896e7642` for the new columns | (this PR) |
