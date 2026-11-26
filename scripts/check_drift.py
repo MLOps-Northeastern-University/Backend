@@ -25,11 +25,13 @@ except BundleError as exc:
 with SessionLocal() as db:
     result = drift.check(db, released, night)
     features = drift.check_features(db, released, night)
+    # Read while the session is open: check_features' commit expired the rows, and reading them after
+    # the session closes raises DetachedInstanceError.
+    looked_at = [f"{m.name.removeprefix('shift_')} {m.value:+.2f}" for m in features
+                 if m.value is not None and abs(m.value) > drift.SHIFT_LOOK]
 psi = "not enough hours" if result["psi"] is None else f"{result['psi']:.3f}"
 print(f"{night} {released.model_id}: psi_p_off {psi} over {result['hours']} hours")
 if result["report"]:
     print(f"Drift: retrain asked for, report at {result['report']}")
-looked_at = [f"{m.name.removeprefix('shift_')} {m.value:+.2f}" for m in features
-             if m.value is not None and abs(m.value) > drift.SHIFT_LOOK]
 if looked_at:
     print(f"Wrist features moved over {drift.SHIFT_LOOK} training SDs (shown only): {', '.join(looked_at)}")

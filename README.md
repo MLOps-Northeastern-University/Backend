@@ -457,6 +457,7 @@ Newest first. One row per merged PR.
 
 | Date | Who | What changed | PR |
 |---|---|---|---|
+| 2026-11-26 | Shaikh Basim | `check_drift` no longer crashes on a night with wrist hours: it read the feature shifts after its database session had closed (`DetachedInstanceError`), which failed the first scheduled `check-drift` run. A test runs the script as the job does | — |
 | 2026-11-25 | Shaikh Basim | A **Deployment** section in this README: what runs where on Google Cloud, setting it up with MLModel's `infra/bootstrap.sh`, deploying, checking it works, the log queries, and rolling back | (this PR) |
 | 2026-11-23 | Shaikh Basim | `GET /health` next to `/healthz`, and the deploy workflow checks it: on Cloud Run, Google's front end answers `/healthz` itself with a 404, so every deploy would have been reported as failed. Comments and docstrings through the app, scripts, tests and the deploy workflow on why things are as they are | (this PR) |
 | 2026-11-23 | Shaikh Basim | The deploy workflow on the Terraform setup: it signs in as `backend-deploy` through the repository's variables, builds the image with a pinned MLModel commit, then only swaps the image of the `api` service, the `migrate` job and the four scheduled jobs (their settings are Terraform in MLModel's `infra/`), and emails the result. `docs/DEPLOY.md` rewritten to match | (this PR) |
