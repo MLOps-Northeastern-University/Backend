@@ -1,4 +1,6 @@
 """The wrist features' shift from training, shown nightly (app/scoring/drift.py check_features)."""
+import runpy
+import sys
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
@@ -66,3 +68,15 @@ def test_running_a_night_again_replaces_its_shifts(db, five_patients):
 def test_a_bundle_without_feature_statistics_writes_nothing(db, five_patients):
     store_hours(db, five_patients, move_mean=0.13)
     assert drift.check_features(db, SimpleNamespace(model_id="m", stats={}), NIGHT.date()) == []
+
+
+def test_the_nightly_job_prints_the_shifts(db, five_patients, monkeypatch, capsys):
+    """scripts/check_drift.py, as the check-drift job runs it: it once read the shifts after its session
+    had closed, and crashed every night there were wrist hours."""
+    store_hours(db, five_patients, move_mean=0.13)
+    monkeypatch.setattr("app.scoring.bundle.active_model", lambda: RELEASED)
+    monkeypatch.setattr(sys, "argv", ["check_drift", NIGHT.date().isoformat()])
+    runpy.run_module("scripts.check_drift", run_name="__main__")
+    out = capsys.readouterr().out
+    assert "psi_p_off not enough hours" in out        # RELEASED has no prediction_reference
+    assert "move_mean +1.50" in out
