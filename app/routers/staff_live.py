@@ -73,6 +73,8 @@ DOSE_RESPONSE_MINUTES = list(range(-60, 301, 60))
 MAIN_MEDICINE_NAMES = ("levodopa", "carbidopa", "sinemet", "rytary", "madopar", "stalevo")
 # Waking hours, from and before, for OFF hours and wear time
 WAKING = (6, 23)
+# The model judges the watch in 10-s windows (the timeline zoomed in all the way)
+WINDOW_SECONDS = 10
 # A dose logged this close to its scheduled time counts as that dose
 DOSE_WINDOW = timedelta(minutes=60)
 STAFF_TITLE = "Message from "
@@ -148,6 +150,10 @@ class SymptomInterval(BaseModel):
     tremor_low: float
     tremor_high: float
     dyskinesia: float
+    # The server's score of the hour so far (Prediction.final false): the hour hasn't ended, or a
+    # late chunk is being scored in. It's replaced as the hour goes on, so the portal shows it as
+    # "so far". The phone's scores and final ones are false.
+    provisional: bool = False
 
 
 class DoseEvent(BaseModel):
@@ -161,6 +167,17 @@ class CheckIn(BaseModel):
     answered_at: datetime | None
 
 
+class WindowScores(BaseModel):
+    """The model's judgement of every worn 10-s window through the day, on the same scale as the hours'
+    tremor: the timeline zoomed in, down to a single window. Offsets are seconds from start (the
+    day's start), oldest first. Only hours the server scored with a window model have them."""
+
+    start: datetime
+    window_seconds: int
+    offsets: list[float]
+    tremor: list[float]
+
+
 class MonitoringDay(BaseModel):
     day: date
     timezone: str
@@ -170,6 +187,7 @@ class MonitoringDay(BaseModel):
     doses: list[DoseEvent]
     check_ins: list[CheckIn]
     complete: bool
+    windows: WindowScores | None = None
 
 
 class TrendDay(BaseModel):
@@ -301,6 +319,19 @@ def is_waking(moment: datetime, tz: ZoneInfo) -> bool:
 def scored_hours(db: Session, patient_id: UUID, start: datetime, end: datetime) -> list[tuple[datetime, float]]:
     """(hour_start, off_risk) for each scored hour, the newest score per hour. The server's score
     (the released model, app/scoring/) is used where an hour has one, else the phone's."""
+    return [(hour, risk) for hour, risk, _ in scored_hours_with_state(db, patient_id, start, end)]
+
+
+def scored_hours_with_state(db: Session, patient_id: UUID, start: datetime,
+                            end: datetime) -> list[tuple[datetime, float, bool]]:
+    """scored_hours, and whether each hour's score is the server's provisional one (the hour so far)."""
+    return [(hour, risk, p.source == "server" and not p.final)
+            for hour, risk, p in newest_scores(db, patient_id, start, end)]
+
+
+def newest_scores(db: Session, patient_id: UUID, start: datetime,
+                  end: datetime) -> list[tuple[datetime, float, Prediction]]:
+    """(hour_start, off_risk, the prediction it's from) for each scored hour: scored_hours' choice."""
     rows = db.scalars(
         select(Prediction).where(
             Prediction.patient_id == patient_id,
@@ -309,13 +340,36 @@ def scored_hours(db: Session, patient_id: UUID, start: datetime, end: datetime) 
             Prediction.hour_start < end,
         )
     ).all()
-    newest: dict[datetime, float] = {}
+    newest: dict[datetime, tuple[float, Prediction]] = {}
     # Phone first, then server, each oldest first, so the server's newest score wins its hour.
     for p in sorted(newest_per_hour(rows), key=lambda p: (p.source == "server", as_utc(p.made_at or p.received_at))):
         risk = off_risk(p)
         if risk is not None and p.hour_start is not None:
-            newest[as_utc(p.hour_start)] = risk
-    return sorted(newest.items())
+            newest[as_utc(p.hour_start)] = (risk, p)
+    return [(hour, risk, p) for hour, (risk, p) in sorted(newest.items())]
+
+
+def tremor_level(risk: float) -> float:
+    """An OFF risk (0 to 1) on the timeline's 0 to 4 scale, as the hours are shown."""
+    return round(min(4.0, max(0.0, risk * 4)), 3)
+
+
+def window_scores(scores: list[tuple[datetime, float, Prediction]], start: datetime) -> WindowScores | None:
+    """Every worn window of the hours the server scored with a window model, as seconds from start
+    and the window's P(OFF and awake) on the tremor scale."""
+    offsets, tremor = [], []
+    for hour, _, p in scores:
+        windows = p.output.get("windows") if p.source == "server" and isinstance(p.output, dict) else None
+        if not windows or not windows.get("p_off"):
+            continue
+        base = (hour - start).total_seconds()
+        asleep = windows.get("p_asleep") or [0.0] * len(windows["p_off"])
+        for t, p_off, p_asleep in zip(windows["t"], windows["p_off"], asleep):
+            offsets.append(round(base + t, 1))
+            tremor.append(tremor_level(p_off * (1 - p_asleep)))
+    if not offsets:
+        return None
+    return WindowScores(start=start, window_seconds=WINDOW_SECONDS, offsets=offsets, tremor=tremor)
 
 
 def off_hours_by_day(hours: list[tuple[datetime, float]], tz: ZoneInfo) -> dict[date, float]:
@@ -574,9 +628,11 @@ def monitoring_day(patient_id: UUID, day: date, staff: dict = Depends(current_st
     start, end = local_day_bounds(day, tz)
 
     symptoms = []
-    for hour, risk in scored_hours(db, patient.id, start, end):
-        tremor = round(min(4.0, max(0.0, risk * 4)), 3)
-        symptoms.append(SymptomInterval(start=hour, tremor=tremor, tremor_low=tremor, tremor_high=tremor, dyskinesia=0.0))
+    scores = newest_scores(db, patient.id, start, end)
+    for hour, risk, p in scores:
+        tremor = tremor_level(risk)
+        symptoms.append(SymptomInterval(start=hour, tremor=tremor, tremor_low=tremor, tremor_high=tremor,
+                                        dyskinesia=0.0, provisional=p.source == "server" and not p.final))
 
     check_ins = []
     requests = db.scalars(
@@ -613,6 +669,7 @@ def monitoring_day(patient_id: UUID, day: date, staff: dict = Depends(current_st
         doses=dose_slots(db, patient.id, day, tz, now),
         check_ins=check_ins,
         complete=end <= now,
+        windows=window_scores(scores, start),
     )
 
 

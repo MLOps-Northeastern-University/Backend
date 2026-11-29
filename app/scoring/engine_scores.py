@@ -93,10 +93,15 @@ def batches(hours: list[datetime]) -> list[list[datetime]]:
 
 
 def server_output(hour: dict) -> dict:
-    """What a prediction stores for one of the engine's hours (model_metrics.off_risk reads it)."""
+    """What a prediction stores for one of the engine's hours (model_metrics.off_risk reads it), with
+    its worn 10-s windows when the model scores windows ({"t": seconds into the hour, "p_off",
+    "p_asleep"}), for the portal's timeline zoomed in."""
     if not hour.get("worn"):
         return {"worn": False}
-    return {"worn": True, "probs": hour["probs"], **{k: hour[k] for k in SUMMARIES if hour.get(k) is not None}}
+    out = {"worn": True, "probs": hour["probs"], **{k: hour[k] for k in SUMMARIES if hour.get(k) is not None}}
+    if hour.get("windows"):
+        out["windows"] = hour["windows"]
+    return out
 
 
 def save_scores(db: Session, patient: Patient, result: dict, now: datetime) -> int:

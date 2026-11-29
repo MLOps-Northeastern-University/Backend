@@ -221,3 +221,79 @@ def test_care_portal_dev_server_may_call_the_api_from_a_browser(client):
     assert response.headers["access-control-allow-origin"] == "http://localhost:5173"
     other = client.options("/v1/staff/inbox", headers={"Origin": "https://evil.example", "Access-Control-Request-Method": "GET"})
     assert "access-control-allow-origin" not in other.headers
+
+
+def test_the_day_marks_the_servers_score_of_the_hour_so_far(client, db):
+    """The portal labels an hour "so far" while the engine's score of it is provisional."""
+    from uuid import UUID
+    from zoneinfo import ZoneInfo
+
+    from app.models import Prediction
+
+    patient_id = enrolled_patient(client)
+    hour = datetime.now(UTC).replace(minute=0, second=0, microsecond=0) - timedelta(hours=1)
+    phone_hour = hour - timedelta(hours=1)
+    client.post("/v1/me/predictions", headers=PHONE, json={"predictions": [
+        {"client_id": "p1", "model_id": "parkinsons-risk-demo-v2", "pack_id": "parkinsons",
+         "made_at": datetime.now(UTC).isoformat(), "hour_start": phone_hour.isoformat(), "output": [0.9]},
+    ]})
+    server = Prediction(patient_id=UUID(patient_id), client_id=f"server-m-v1-{hour:%Y%m%dT%H}", model_id="m-v1",
+                        hour_start=hour, source="server", final=False, made_at=datetime.now(UTC),
+                        output={"worn": True, "p_off": 0.5, "p_asleep": 0.0}, payload={})
+    db.add(server)
+    db.commit()
+
+    def day_view():
+        day = hour.astimezone(ZoneInfo("America/New_York")).date().isoformat()
+        symptoms = client.get(f"/v1/staff/patients/{patient_id}/monitoring/days/{day}", headers=STAFF).json()["symptoms"]
+        return {datetime.fromisoformat(s["start"].replace("Z", "+00:00")): s["provisional"] for s in symptoms}
+
+    first = day_view()
+    assert first[hour] is True
+    if phone_hour in first:                                 # same local day, unless just after midnight
+        assert first[phone_hour] is False                    # the phone's: never provisional
+    server.final = True
+    db.commit()
+    assert day_view()[hour] is False
+
+
+def test_the_day_has_every_window_the_engine_judged_for_zooming_in(client, db):
+    """The timeline zooms from hours down to single 10-s windows: the day sends each window's P(OFF and
+    awake) on the hours' scale, at its time from the day's start. Hours the phone scored have none."""
+    from uuid import UUID
+    from zoneinfo import ZoneInfo
+
+    from app.models import Prediction
+    from app.scoring.engine_scores import server_output
+
+    patient_id = enrolled_patient(client)
+    tz = ZoneInfo("America/New_York")
+    day = (datetime.now(tz) - timedelta(days=1)).date()                     # a whole past day
+    hour = datetime(day.year, day.month, day.day, 10, tzinfo=tz).astimezone(UTC)
+    engine_hour = {"worn": True, "probs": {"state_now": [0.1] * 7}, "p_off": 0.5, "p_asleep": 0.0,
+                   "windows": {"t": [0.0, 10.0, 3590.0], "p_off": [0.2, 0.9, 0.5], "p_asleep": [0.0, 0.5, 1.0]}}
+    db.add(Prediction(patient_id=UUID(patient_id), client_id="server-m-v1-x", model_id="m-v1", hour_start=hour,
+                      source="server", final=True, made_at=hour, output=server_output(engine_hour), payload={}))
+    db.commit()
+
+    got = client.get(f"/v1/staff/patients/{patient_id}/monitoring/days/{day.isoformat()}", headers=STAFF).json()
+    windows = got["windows"]
+    start = datetime(day.year, day.month, day.day, tzinfo=tz)
+    assert datetime.fromisoformat(windows["start"].replace("Z", "+00:00")) == start
+    assert windows["window_seconds"] == 10
+    base = (hour - start).total_seconds()                                    # 10:00 local, 36000 s in
+    assert windows["offsets"] == [base, base + 10, base + 3590]
+    assert windows["tremor"] == [0.8, 1.8, 0.0]                              # 4 x P(OFF) x P(awake)
+
+    other = enrolled_patient_two(client)
+    empty = client.get(f"/v1/staff/patients/{other}/monitoring/days/{day.isoformat()}", headers=STAFF).json()
+    assert empty["windows"] is None
+
+
+def enrolled_patient_two(client) -> str:
+    """A second patient, on its own phone."""
+    created = client.post("/v1/staff/patients", json={**NEW_PATIENT, "full_name": "Second Patient"},
+                          headers=STAFF).json()
+    phone = {"Authorization": "Bearer dev-phone-2"}
+    assert client.post("/v1/enroll", json={"code": created["one_time_code"]}, headers=phone).status_code == 200
+    return created["patient_id"]

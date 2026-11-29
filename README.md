@@ -465,6 +465,7 @@ Newest first. One row per merged PR.
 
 | Date | Who | What changed | PR |
 |---|---|---|---|
+| 2026-11-29 | Sam Selvaraj | The portal's day view sends every 10-s window the engine judged (`windows`: offsets from the day's start and the tremor-scale value), so the timeline zooms from hours down to single windows; each hour also says whether its score is `provisional` (the hour so far). The windows are stored with each hour's prediction | — |
 | 2026-11-29 | Sam Selvaraj | Scoring through MLModel's inference engine: a copy of each chunk in the watch bucket; each patient's hours scored at their pace (1 to 60 minutes) by a once-a-minute dispatch and Cloud Tasks, through `/internal/` calls that need a Google ID token; provisional scores of the hour so far (`predictions.final`), scored again when a late chunk arrives; Live mode in the care plan; the model, PyTorch and the MLModel copy out of the image | — |
 | 2026-11-26 | Shaikh Basim | `check_drift` no longer crashes on a night with wrist hours: it read the feature shifts after its database session had closed (`DetachedInstanceError`), which failed the first scheduled `check-drift` run. A test runs the script as the job does | — |
 | 2026-11-25 | Shaikh Basim | A **Deployment** section in this README: what runs where on Google Cloud, setting it up with MLModel's `infra/bootstrap.sh`, deploying, checking it works, the log queries, and rolling back | (this PR) |
