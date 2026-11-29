@@ -30,10 +30,6 @@ env:
   # each Cloud Run revision traces back to a commit and an older image can be redeployed to roll back.
   REGION: us-central1
   IMAGE: us-central1-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/ml/api:${{ github.sha }}
-  # The MLModel commit whose code scoring runs (app/scoring/pipelines.py), baked into the image.
-  # Pinned, so an MLModel change reaches the server only through a commit here. Never main: the
-  # Dockerfile's default, which still has the old code.
-  MLMODEL_REF: 6b4c77d4f7a4307a911cddfad2a32bf672a7af66
 
 jobs:
   deploy:
@@ -61,12 +57,11 @@ jobs:
 
       # configure-docker lets docker push to Artifact Registry with gcloud's credentials. --platform
       # linux/amd64 because that is what Cloud Run runs; it matters when the same build runs on an ARM laptop.
-      # MLMODEL_REF picks the MLModel code baked into the image. The push needs roles/artifactregistry.writer
-      # on the ml repository.
+      # The push needs roles/artifactregistry.writer on the ml repository.
       - name: Build and push the image
         run: |
           gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet
-          docker build --platform linux/amd64 --build-arg MLMODEL_REF="$MLMODEL_REF" -t "$IMAGE" .
+          docker build --platform linux/amd64 -t "$IMAGE" .
           docker push "$IMAGE"
 
       # Before the API, so the new code never runs on the old tables.

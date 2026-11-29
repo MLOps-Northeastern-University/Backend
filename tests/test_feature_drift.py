@@ -74,7 +74,7 @@ def test_the_nightly_job_prints_the_shifts(db, five_patients, monkeypatch, capsy
     """scripts/check_drift.py, as the check-drift job runs it: it once read the shifts after its session
     had closed, and crashed every night there were wrist hours."""
     store_hours(db, five_patients, move_mean=0.13)
-    monkeypatch.setattr("app.scoring.bundle.active_model", lambda: RELEASED)
+    monkeypatch.setattr("app.scoring.release.active_release", lambda: RELEASED)
     monkeypatch.setattr(sys, "argv", ["check_drift", NIGHT.date().isoformat()])
     runpy.run_module("scripts.check_drift", run_name="__main__")
     out = capsys.readouterr().out

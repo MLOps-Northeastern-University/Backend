@@ -27,8 +27,8 @@ from app.models import Enrollment, Patient, Prediction, WristHour, as_utc
 logger = logging.getLogger("mednova.scoring")
 
 PACK = "parkinsons"
-# What the engine works out for a worn hour, besides each label's probabilities (outputs.py has
-# the same three for the hourly job's own scores).
+# What the engine works out for a worn hour, besides each label's probabilities: P(OFF) if awake,
+# P(asleep), P(any tremor). model_metrics.off_risk reads the first two.
 SUMMARIES = ("p_off", "p_asleep", "p_any_tremor")
 
 
@@ -89,7 +89,7 @@ def batches(hours: list[datetime]) -> list[list[datetime]]:
 
 
 def server_output(hour: dict) -> dict:
-    """What a prediction stores for one of the engine's hours (outputs.py reads it)."""
+    """What a prediction stores for one of the engine's hours (model_metrics.off_risk reads it)."""
     if not hour.get("worn"):
         return {"worn": False}
     return {"worn": True, "probs": hour["probs"], **{k: hour[k] for k in SUMMARIES if hour.get(k) is not None}}

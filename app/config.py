@@ -73,8 +73,8 @@ class Settings(BaseSettings):
 
     # ---- scoring with the released model (app/scoring/) ----
     # The inference engine's address (Cloud Run service engine, MLModel infra/engine.tf): the
-    # hours are scored there (app/engine.py, app/scoring/engine_scores.py). Unset, score-hours
-    # scores in its own process with the settings below, as before the engine.
+    # hours are scored there (app/engine.py, app/scoring/engine_scores.py). Unset, nothing is
+    # scored on the server (a laptop without the engine).
     engine_url: str | None = None
     # How often each patient's hours are scored through the engine, in minutes: 1, 5, 10, 15, 30
     # or 60 (app/scoring/pace.py). A patient's own pace (Live mode sets 1) wins over this.
@@ -87,21 +87,10 @@ class Settings(BaseSettings):
     # every internal call is refused.
     internal_url: str | None = None
     internal_caller: str | None = None
-    # The MLModel repo's checkout: the Backend scores with its pipelines' own code (model_pipeline
-    # and data_pipeline), so a model scores exactly as it was trained. /opt/mlmodel in the Docker
-    # image; on a laptop, the checkout next to this one.
-    mlmodel_dir: str = "../MLModel"
     # The model registry (a folder, or gs://bucket: the model pipeline's MODEL_REGISTRY) and the
-    # model family. The Backend scores with the version its active.json names.
+    # model family: which version is out, and its stats.json for the drift check (app/scoring/release.py).
     model_registry: str = "gs://team17-mlops-neu-models"
     model_family: str = "parkinsons-risk"
-    # harnet10's weights (a folder or gs:// path): never in git or the image, under its licence.
-    harnet_dir: str = "gs://team17-mlops-neu-training-data/harnet10"
-    # Where this machine keeps the bundle, harnet10 and harnet10's feature cache.
-    scoring_cache_dir: str = ".scoring-cache"
-    # Days of history before each scored hour: the patient baseline compares the patient with
-    # their own last 7 days.
-    scoring_history_days: int = 7
     # How far back to look for hours not scored yet, and how long after an hour ends to wait for
     # its last chunks before scoring it.
     scoring_lookback_hours: int = 48

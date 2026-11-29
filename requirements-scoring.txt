@@ -1,8 +1,0 @@
-# What scoring with the released model needs on top of requirements.txt (app/scoring/,
-# scripts/score_hours.py, scripts/check_drift.py). The API itself runs without them.
-# The same pins as MLModel's Model_Pipeline/requirements.txt: a saved model loads only under the
-# scikit-learn it was pickled with. PyTorch's CPU build goes first, from its own index:
-#   pip install torch==2.12.1 --index-url https://download.pytorch.org/whl/cpu
-pandas==2.2.3
-scikit-learn==1.5.2
-torch==2.12.1

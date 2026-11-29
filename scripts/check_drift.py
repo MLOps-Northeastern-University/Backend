@@ -11,14 +11,14 @@ from datetime import UTC, date, datetime, timedelta
 
 from app.db import SessionLocal
 from app.scoring import drift
-from app.scoring.bundle import BundleError, active_model
+from app.scoring.release import ReleaseError, active_release
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 night = date.fromisoformat(sys.argv[1]) if len(sys.argv) > 1 else datetime.now(UTC).date() - timedelta(days=1)
 
 try:
-    released = active_model()
-except BundleError as exc:
+    released = active_release()
+except ReleaseError as exc:
     print(f"Not checking: {exc}", file=sys.stderr)
     sys.exit(1)
 
