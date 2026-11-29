@@ -66,6 +66,11 @@ class Settings(BaseSettings):
     # counts as worn. scripts/compute_wrist_hours.py applies a change to stored hours.
     wrist_nonwear_minutes: int = 60
 
+    # Where a copy of each watch chunk goes for the inference engine (app/chunk_copies.py): a
+    # folder, or gs://<project>-watch/chunks on Cloud Run. Unset: no copy, as on a laptop
+    # without the engine. The chunks themselves stay in the database either way.
+    watch_chunks: str | None = None
+
     # ---- scoring with the released model (app/scoring/) ----
     # The MLModel repo's checkout: the Backend scores with its pipelines' own code (model_pipeline
     # and data_pipeline), so a model scores exactly as it was trained. /opt/mlmodel in the Docker
