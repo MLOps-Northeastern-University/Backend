@@ -48,6 +48,7 @@ from app.patient_data import (
     request_view,
     stored_client_ids,
 )
+from app.scoring.engine_scores import reopen_hours
 from app.schemas import (
     CarePlanResponse,
     DosesSaved,
@@ -883,6 +884,8 @@ def upload_watch_chunk(
             # Work out again the hours this chunk adds to, with it
             end_ms = chunk["start_ms"] + chunk["samples"] * 1000 / chunk["rate_hz"]
             update_hours_near(db, enrollment.patient_id, chunk["start_ms"], end_ms)
+            # Hours the engine already scored without this chunk are scored again at the next slot
+            reopen_hours(db, enrollment.patient_id, chunk["start_ms"], end_ms)
             db.commit()
 
     return WatchChunkSaved(id=saved.id, client_id=saved.client_id)

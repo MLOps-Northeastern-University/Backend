@@ -244,3 +244,38 @@ def test_metrics_and_drift_count_only_final_scores(db, patient):
     assert [p.output["p_off"] for p in counted] == [0.7]
     values, patients = drift.night_p_off(db, "m-v1", night)
     assert values.tolist() == [0.7] and patients == 1
+
+
+# ---- late chunks ---------------------------------------------------------------------------------------
+
+def test_a_late_chunk_sends_its_hours_back_to_be_scored(client, db, patient, monkeypatch):
+    from app.config import settings
+    from tests.test_scoring import upload
+
+    monkeypatch.setattr(settings, "engine_url", URL)
+    nine = datetime(2026, 11, 2, 9, tzinfo=UTC)
+    for hour in (nine, nine + H, nine + 2 * H):
+        prediction(db, patient, hour, final=True)
+    db.add(Prediction(patient_id=patient.id, client_id="phone-1", model_id="m-v1", hour_start=nine + H,
+                      source="phone", output=[0.4], payload={}))
+    db.commit()
+
+    upload(client, nine + H + timedelta(minutes=50), 600)                # 10:50 to 11:00, after both were scored
+
+    db.expire_all()
+    final = {(p.source, p.hour_start): p.final for p in db.scalars(select(Prediction))}
+    assert final == {("server", nine): True, ("server", nine + H): False, ("server", nine + 2 * H): True,
+                     ("phone", nine + H): True}
+    assert nine + H in hours_to_score(db, patient, "m-v1", nine + 3 * H + timedelta(minutes=40))
+
+
+def test_without_the_engine_a_late_chunk_changes_no_score(client, db, patient, monkeypatch):
+    from app.config import settings
+    from tests.test_scoring import upload
+
+    monkeypatch.setattr(settings, "engine_url", None)
+    nine = datetime(2026, 11, 2, 9, tzinfo=UTC)
+    prediction(db, patient, nine, final=True)
+    upload(client, nine + timedelta(minutes=20), 600)
+    db.expire_all()
+    assert db.scalars(select(Prediction)).one().final is True

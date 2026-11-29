@@ -8,14 +8,15 @@ scored too, on the windows so far: that's the pace setting's provisional score o
 Each hour is stored as one server prediction per model (client_id server-<model>-<hour>, as the
 hourly job always stored them): a provisional score is replaced in place as the hour goes on, then
 by the final one, and a final score is never replaced by a provisional one. The engine says which
-each is. A new release scores the hours again, as its own predictions.
+each is. A new release scores the hours again, as its own predictions. A chunk that arrives after
+its hour was scored puts the hour's score back to provisional (reopen_hours), to be scored again.
 """
 
 import logging
 import uuid
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
@@ -54,6 +55,25 @@ def hours_to_score(db: Session, patient: Patient, model_id: str, now: datetime, 
                Prediction.final.is_(True), Prediction.hour_start >= first)
     ).all()}
     return sorted(as_utc(h) for h in with_data if as_utc(h) not in scored)
+
+
+def reopen_hours(db: Session, patient_id, start_ms: float, end_ms: float) -> int:
+    """A chunk from start_ms to end_ms arrived late, for hours already scored: their final scores go
+    back to provisional, so the patient's next pace slot scores them again with it (the engine reads
+    an hour's chunks afresh whenever it's asked for it). Returns how many. The caller commits.
+
+    Only when the engine scores (ENGINE_URL): the in-process job stores an hour once and can't replace it.
+    """
+    if not settings.engine_url:
+        return 0
+    first = floor_hour(datetime.fromtimestamp(start_ms / 1000, tz=UTC))
+    end = datetime.fromtimestamp(end_ms / 1000, tz=UTC)
+    return db.execute(
+        update(Prediction)
+        .where(Prediction.patient_id == patient_id, Prediction.source == "server", Prediction.final.is_(True),
+               Prediction.hour_start >= first, Prediction.hour_start < end)
+        .values(final=False)
+    ).rowcount or 0
 
 
 def batches(hours: list[datetime]) -> list[list[datetime]]:
