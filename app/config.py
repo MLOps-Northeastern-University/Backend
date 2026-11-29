@@ -66,22 +66,34 @@ class Settings(BaseSettings):
     # counts as worn. scripts/compute_wrist_hours.py applies a change to stored hours.
     wrist_nonwear_minutes: int = 60
 
+    # Where a copy of each watch chunk goes for the inference engine (app/chunk_copies.py): a
+    # folder, or gs://<project>-watch/chunks on Cloud Run. Unset: no copy, as on a laptop
+    # without the engine. The chunks themselves stay in the database either way.
+    watch_chunks: str | None = None
+    # Where the engine keeps its summary of each scored hour (gs://<project>-watch/engine-store on
+    # Cloud Run): a purged patient's goes with their data (app/engine_store.py). Unset: nothing to delete.
+    engine_store: str | None = None
+
     # ---- scoring with the released model (app/scoring/) ----
-    # The MLModel repo's checkout: the Backend scores with its pipelines' own code (model_pipeline
-    # and data_pipeline), so a model scores exactly as it was trained. /opt/mlmodel in the Docker
-    # image; on a laptop, the checkout next to this one.
-    mlmodel_dir: str = "../MLModel"
+    # The inference engine's address (Cloud Run service engine, MLModel infra/engine.tf): the
+    # hours are scored there (app/engine.py, app/scoring/engine_scores.py). Unset, nothing is
+    # scored on the server (a laptop without the engine).
+    engine_url: str | None = None
+    # How often each patient's hours are scored through the engine, in minutes: 1, 5, 10, 15, 30
+    # or 60 (app/scoring/pace.py). A patient's own pace (Live mode sets 1) wins over this.
+    scoring_pace_minutes: int = 60
+    # The Cloud Tasks queue the once-a-minute dispatch puts each patient due in, as
+    # projects/<p>/locations/<region>/queues/<name>. Unset: the dispatch scores them itself.
+    scoring_queue: str | None = None
+    # The /internal/ calls (app/internal_auth.py): this API's own address, which their Google ID
+    # tokens are made for, and the one account they may come from (backend-scheduler). Unset:
+    # every internal call is refused.
+    internal_url: str | None = None
+    internal_caller: str | None = None
     # The model registry (a folder, or gs://bucket: the model pipeline's MODEL_REGISTRY) and the
-    # model family. The Backend scores with the version its active.json names.
+    # model family: which version is out, and its stats.json for the drift check (app/scoring/release.py).
     model_registry: str = "gs://team17-mlops-neu-models"
     model_family: str = "parkinsons-risk"
-    # harnet10's weights (a folder or gs:// path): never in git or the image, under its licence.
-    harnet_dir: str = "gs://team17-mlops-neu-training-data/harnet10"
-    # Where this machine keeps the bundle, harnet10 and harnet10's feature cache.
-    scoring_cache_dir: str = ".scoring-cache"
-    # Days of history before each scored hour: the patient baseline compares the patient with
-    # their own last 7 days.
-    scoring_history_days: int = 7
     # How far back to look for hours not scored yet, and how long after an hour ends to wait for
     # its last chunks before scoring it.
     scoring_lookback_hours: int = 48
@@ -111,7 +123,16 @@ class Settings(BaseSettings):
     # phone sent and can send things back. It has no sign-in.
     dev_tools: bool = False
 
-    model_config = SettingsConfigDict(env_file=".env")
+    # A setting this version doesn't have is ignored, so an older .env (MLMODEL_DIR, HARNET_DIR, ... from
+    # before the engine) still starts the API.
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    @field_validator("scoring_pace_minutes")
+    @classmethod
+    def check_scoring_pace(cls, value: int) -> int:
+        if value not in (1, 5, 10, 15, 30, 60):
+            raise ValueError("SCORING_PACE_MINUTES must divide the hour: 1, 5, 10, 15, 30 or 60.")
+        return value
 
     @field_validator("staff_directory")
     @classmethod

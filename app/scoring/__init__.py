@@ -1,18 +1,15 @@
-"""Scoring each patient's hours with the released model, on the server.
+"""Scoring each patient's hours with the released model: through the inference engine.
 
-The model is whatever the model registry's active.json names (bundle.py), so a new release is
-picked up with no change here. Any model family scores: each saved model lists the inputs it
-needs (windows, events, patients, features), and inputs.py builds those from this database the way
-the data pipeline built them for training, with the pipelines' own code (pipelines.py). score.py
-scores the hours not scored yet and stores them as predictions with source "server".
+The engine (MLModel Model_Pipeline/serving/, app/engine.py's client) loads whatever the model
+registry's active.json names and scores from the copy of the watch chunks (app/chunk_copies.py).
+Here the Backend decides which hours to ask for, and when, and stores what comes back:
 
-    pipelines.py   the MLModel pipelines' code, from its checkout (settings.mlmodel_dir)
-    bundle.py      the active version: fetched from the registry, checked, loaded
-    inputs.py      one patient's inputs, from their watch chunks, doses, check-ins and record
-    score.py       score the hours not scored yet, for every patient
-    outputs.py     what a stored prediction says: P(OFF), P(asleep), P(any tremor)
-    drift.py       the nightly prediction-drift check, and the report that asks for a retrain
+    engine_scores.py   the hours without a final score, scored and stored as server predictions
+    pace.py            how often each patient is scored (1 to 60 minutes; Live mode is 1)
+    release.py         which version is out, and its stats.json, for the drift check
+    drift.py           the nightly prediction-drift check, and the report that asks for a retrain
 
-    python -m scripts.score_hours      # hourly (Cloud Scheduler), or by hand
-    python -m scripts.check_drift      # nightly
+    POST /internal/scoring/dispatch    once a minute (Cloud Scheduler): the patients due (app/routers/internal.py)
+    python -m scripts.score_hours      hourly backstop, for any hour the dispatch missed
+    python -m scripts.check_drift      nightly
 """

@@ -7,7 +7,7 @@ How the Backend is built: the options we considered for each choice and why we p
 ```text
 Watch ──movement data──▶ AndroidApp ──upload──▶ Backend ──API──▶ Careportal
                                                    ▲
-                                         model from MLModel
+                                  MLModel's inference engine
 ```
 
 The Backend receives data from the app, runs the model, stores results, and serves the app and the portal. The decisions about the deploy target and where the model runs affect every repo, so they are recorded here.
@@ -86,6 +86,11 @@ _Decided · Owner: Sam Selvaraj · Date: 2026-11-18_
 
 **Decision:** The model runs inside the Backend, as scoring jobs from the API's own image (`app/scoring/`; `scripts/score_hours.py` hourly, `scripts/check_drift.py` nightly), not in the request path. It scores with the version the MLModel registry's `active.json` names, fetched and checked against its manifest, with the MLModel pipelines' own code from the MLModel checkout in the image.
 **Why:** One service to deploy. Releases and rollbacks are the registry's: switching `active.json` changes the model the next run uses, with no Backend deploy. Running the pipelines' own code means live data is cut and scored exactly as in training, and any model family fits. Scoring is cheap on CPU (about 1.5 s for an hour of one patient's watch data).
+
+_Changed · Owner: Sam Selvaraj · Date: 2026-11-29_
+
+**Decision:** The model moves out of the Backend into MLModel's inference engine, a private Cloud Run service (`Model_Pipeline/serving/`) that only the Backend's accounts may call. The API keeps a copy of each watch chunk in a bucket the engine reads, and asks it to score each patient's hours at a pace set per patient (1 to 60 minutes): Cloud Scheduler calls the API each minute, which queues a Cloud Task per patient due. The hour so far is stored as a provisional score until its final one. The Backend image drops the model, PyTorch and the MLModel copy.
+**Why:** Scoring every hour from a job couldn't show the watch streaming, and loading the model in every job (4 GB, a minute to start) made a faster pace costly. The engine keeps the model loaded and each finished hour's summary, so scoring the hour so far takes about a second, and a new model needs no Backend change at all. It reads chunks from the bucket rather than the database, so it holds no database access; the database stays where chunks are kept, with the copy written before each upload is accepted.
 
 ## 5. Authentication
 
