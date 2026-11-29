@@ -1,7 +1,18 @@
 import uuid
 from datetime import UTC, date, datetime
 
-from sqlalchemy import JSON, BigInteger, Date, DateTime, Float, ForeignKey, LargeBinary, String, UniqueConstraint
+from sqlalchemy import (
+    JSON,
+    BigInteger,
+    Date,
+    DateTime,
+    Float,
+    ForeignKey,
+    LargeBinary,
+    String,
+    UniqueConstraint,
+    true,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db import Base
@@ -99,6 +110,10 @@ class Enrollment(Base):
     # How the watch records, Parkinson's only: {"rate_hz": 100, "chunk_minutes": 10, ...}.
     # Empty means the app's defaults.
     watch_settings: Mapped[dict | None] = mapped_column(JSON)
+    # How often the server scores this patient's hours, in minutes (1 to 60): the hour so far is
+    # scored again at this pace, as a provisional score, until the hour ends and gets its final
+    # one. Empty means SCORING_PACE_MINUTES. Live mode in the care portal sets 1.
+    scoring_pace_minutes: Mapped[int | None] = mapped_column()
 
     # Which phone model this patient gets (app/phone_models.py). None means the
     # pack's default, "" means none. The previous one can still be downloaded,
@@ -366,6 +381,10 @@ class Prediction(Base):
     # instead ({"worn", "probs", "p_off", "p_asleep", "p_any_tremor"}, app/scoring/outputs.py):
     # JSON holds either, and model_metrics.off_risk reads both.
     output: Mapped[list | None] = mapped_column(JSON)
+    # False for the server's score of an hour that hadn't ended (plus its grace minutes) when it was
+    # scored: the hour so far, replaced in place as the hour goes on and then by the final score.
+    # The nightly metrics and the drift check count final scores only. The phone's are always final.
+    final: Mapped[bool] = mapped_column(default=True, server_default=true())
     # The item as sent. A phone's may carry the model's inputs, latency_ms and nudged, which
     # the nightly metrics (drift, latency) and /dev read; the server's names the release
     # and the kinds of input it used.

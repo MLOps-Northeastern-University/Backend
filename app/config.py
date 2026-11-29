@@ -72,6 +72,10 @@ class Settings(BaseSettings):
     watch_chunks: str | None = None
 
     # ---- scoring with the released model (app/scoring/) ----
+    # The inference engine's address (Cloud Run service engine, MLModel infra/engine.tf): the
+    # hours are scored there (app/engine.py, app/scoring/engine_scores.py). Unset, score-hours
+    # scores in its own process with the settings below, as before the engine.
+    engine_url: str | None = None
     # The MLModel repo's checkout: the Backend scores with its pipelines' own code (model_pipeline
     # and data_pipeline), so a model scores exactly as it was trained. /opt/mlmodel in the Docker
     # image; on a laptop, the checkout next to this one.

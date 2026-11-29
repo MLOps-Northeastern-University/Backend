@@ -1,4 +1,6 @@
-"""Score the hours not scored yet: every Parkinson's patient's, with the released model.
+"""Score the hours not scored yet: every Parkinson's patient's, with the released model, in this
+process. score-hours does this only while ENGINE_URL is unset; with it, the engine scores
+(engine_scores.py), and this goes once the engine is the only way.
 
 An hour is scored once it has ended (plus settings.scoring_grace_minutes, for its last chunks) and
 has watch data, for each model version: a new release scores the hours again, as its own
@@ -13,38 +15,15 @@ import logging
 from datetime import datetime, timedelta
 
 import numpy as np
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.models import Enrollment, Patient, Prediction, WristHour, as_utc
+from app.models import Patient, Prediction
+from app.scoring.engine_scores import PACK, hours_to_score, parkinsons_patients
 from app.scoring.inputs import InputsMissing, Span, dataset_for
 from app.scoring.outputs import server_output
 
 logger = logging.getLogger("mednova.scoring")
-
-PACK = "parkinsons"
-
-
-def floor_hour(when: datetime) -> datetime:
-    return as_utc(when).replace(minute=0, second=0, microsecond=0)
-
-
-def hours_to_score(db: Session, patient: Patient, model_id: str, now: datetime) -> list[datetime]:
-    """The ended hours with watch data, within the lookback, that this model hasn't scored yet."""
-    last = floor_hour(now - timedelta(minutes=settings.scoring_grace_minutes))   # this hour hasn't ended
-    first = last - timedelta(hours=settings.scoring_lookback_hours)
-    with_data = db.scalars(
-        select(WristHour.hour_start)
-        .where(WristHour.patient_id == patient.id, WristHour.hour_start >= first, WristHour.hour_start < last)
-    ).all()
-    scored = set(db.scalars(
-        select(Prediction.hour_start)
-        .where(Prediction.patient_id == patient.id, Prediction.source == "server", Prediction.model_id == model_id,
-               Prediction.hour_start >= first)
-    ).all())
-    scored = {as_utc(h) for h in scored}
-    return sorted(as_utc(h) for h in with_data if as_utc(h) not in scored)
 
 
 def score_patient(db: Session, patient: Patient, released, now: datetime) -> int:
@@ -84,14 +63,6 @@ def _worn_hours(dataset, pid: str) -> set[int]:
         return set(range(len(dataset.hours)))
     windows = dataset.windows[pid]
     return set(np.unique(windows.time_s[windows.worn] // 3600).astype(int).tolist())
-
-
-def parkinsons_patients(db: Session) -> list[Patient]:
-    """Every enrolled patient whose plan is Parkinson's."""
-    patients = db.scalars(
-        select(Patient).join(Enrollment, Enrollment.patient_id == Patient.id).where(Enrollment.status == "active")
-    ).all()
-    return [p for p in patients if PACK in (p.conditions or [])]
 
 
 def score_all(db: Session, released, now: datetime) -> dict:
