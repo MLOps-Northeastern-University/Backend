@@ -62,11 +62,15 @@ def reopen_hours(db: Session, patient_id, start_ms: float, end_ms: float) -> int
     back to provisional, so the patient's next pace slot scores them again with it (the engine reads
     an hour's chunks afresh whenever it's asked for it). Returns how many. The caller commits.
 
-    Only when the engine scores (ENGINE_URL): the in-process job stores an hour once and can't replace it.
+    Only hours within the lookback, which hours_to_score asks for again: an older one keeps its final
+    score rather than becoming provisional for good. Nothing without the engine (ENGINE_URL).
     """
     if not settings.engine_url:
         return 0
-    first = floor_hour(datetime.fromtimestamp(start_ms / 1000, tz=UTC))
+    now = datetime.now(UTC)
+    lookback = floor_hour(now - timedelta(minutes=settings.scoring_grace_minutes)) - timedelta(
+        hours=settings.scoring_lookback_hours)
+    first = max(floor_hour(datetime.fromtimestamp(start_ms / 1000, tz=UTC)), lookback)
     end = datetime.fromtimestamp(end_ms / 1000, tz=UTC)
     return db.execute(
         update(Prediction)

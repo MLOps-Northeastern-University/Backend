@@ -253,7 +253,7 @@ def test_a_late_chunk_sends_its_hours_back_to_be_scored(client, db, patient, mon
     from tests.test_scoring import upload
 
     monkeypatch.setattr(settings, "engine_url", URL)
-    nine = datetime(2026, 11, 2, 9, tzinfo=UTC)
+    nine = datetime.now(UTC).replace(minute=0, second=0, microsecond=0) - 6 * H     # within the lookback
     for hour in (nine, nine + H, nine + 2 * H):
         prediction(db, patient, hour, final=True)
     db.add(Prediction(patient_id=patient.id, client_id="phone-1", model_id="m-v1", hour_start=nine + H,
@@ -266,7 +266,7 @@ def test_a_late_chunk_sends_its_hours_back_to_be_scored(client, db, patient, mon
     final = {(p.source, p.hour_start): p.final for p in db.scalars(select(Prediction))}
     assert final == {("server", nine): True, ("server", nine + H): False, ("server", nine + 2 * H): True,
                      ("phone", nine + H): True}
-    assert nine + H in hours_to_score(db, patient, "m-v1", nine + 3 * H + timedelta(minutes=40))
+    assert nine + H in hours_to_score(db, patient, "m-v1", datetime.now(UTC))
 
 
 def test_without_the_engine_a_late_chunk_changes_no_score(client, db, patient, monkeypatch):
@@ -279,3 +279,36 @@ def test_without_the_engine_a_late_chunk_changes_no_score(client, db, patient, m
     upload(client, nine + timedelta(minutes=20), 600)
     db.expire_all()
     assert db.scalars(select(Prediction)).one().final is True
+
+
+def test_a_late_chunk_leaves_hours_past_the_lookback_final(client, db, patient, monkeypatch):
+    """They'd never be asked for again, so they'd stay provisional for good: they keep their final score."""
+    from app.config import settings
+    from tests.test_scoring import upload
+
+    monkeypatch.setattr(settings, "engine_url", URL)
+    old = datetime.now(UTC).replace(minute=0, second=0, microsecond=0) - timedelta(hours=60)
+    prediction(db, patient, old, final=True)
+    upload(client, old + timedelta(minutes=20), 600)
+    db.expire_all()
+    assert db.scalars(select(Prediction)).one().final is True
+
+
+def test_the_nightly_sync_sends_hours_scored_without_a_chunk_back(client, db, patient, tmp_path, monkeypatch):
+    """At the switch to the engine, recent chunks are only in the database: an hour scored before the
+    sync copied them is scored again once they're in the bucket."""
+    from app.chunk_copies import ChunkCopies, sync
+    from app.config import settings
+    from tests.test_scoring import upload
+
+    hour = datetime.now(UTC).replace(minute=0, second=0, microsecond=0) - timedelta(hours=3)
+    monkeypatch.setattr(settings, "watch_chunks", None)
+    monkeypatch.setattr(settings, "engine_url", None)
+    upload(client, hour + timedelta(minutes=10), 600)                  # stored, not copied
+    prediction(db, patient, hour, final=True)                          # scored without it
+    monkeypatch.setattr(settings, "engine_url", URL)
+
+    assert sync(db, ChunkCopies(str(tmp_path / "chunks"))) == 1
+    db.commit()
+    db.expire_all()
+    assert db.scalars(select(Prediction)).one().final is False

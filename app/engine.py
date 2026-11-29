@@ -26,7 +26,7 @@ logger = logging.getLogger("mednova.scoring")
 # The engine's own limit on hours per call (serving/scoring.py MAX_HOURS).
 MAX_HOURS = 72
 # The engine's request timeout is 120 s (infra/engine.tf); a call waits a little longer.
-TIMEOUT_S = 150
+TIMEOUT_S = 130
 # Statuses worth trying again: not loaded yet, overloaded, or a gateway in between.
 RETRY_STATUS = {429, 500, 502, 503, 504}
 # Google ID tokens last an hour; one is made again after this.
@@ -119,7 +119,9 @@ def _google_id_token(audience: str) -> str:
 
 @lru_cache
 def _client(url: str) -> EngineClient:
-    return EngineClient(url)
+    # One retry: a scoring task's call has to end within its deadline (app/cloud_tasks.py), and Cloud
+    # Tasks tries a failed task again itself.
+    return EngineClient(url, retries=1)
 
 
 def engine_client() -> EngineClient | None:

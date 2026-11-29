@@ -211,3 +211,26 @@ def test_the_pace_must_divide_the_hour(monkeypatch):
 
     with pytest.raises(ValueError, match="divide the hour"):
         Settings(scoring_pace_minutes=7)
+
+
+def test_cloud_tasks_out_of_reach_is_one_patients_failure(monkeypatch):
+    monkeypatch.setattr(settings, "scoring_queue", "projects/p/locations/us-central1/queues/scoring")
+    monkeypatch.setattr(settings, "internal_url", API)
+    monkeypatch.setattr(settings, "internal_caller", CALLER)
+
+    class Down:
+        def post(self, *args, **kwargs):
+            raise ConnectionError("no route")
+
+    with pytest.raises(cloud_tasks.TaskError, match="couldn't reach"):
+        cloud_tasks.enqueue("score-p-1", "/x", session=Down())
+
+
+def test_an_older_env_file_still_starts(tmp_path):
+    from app.config import Settings
+
+    env = tmp_path / ".env"
+    env.write_text("DATABASE_URL=postgresql+psycopg://x:y@localhost/z\nSECRET_KEY=s\n"
+                   "MLMODEL_DIR=../MLModel\nHARNET_DIR=gs://b/harnet10\nSCORING_CACHE_DIR=.c\n")
+    loaded = Settings(_env_file=str(env))                 # no ValidationError for the three old names
+    assert not hasattr(loaded, "mlmodel_dir") and not hasattr(loaded, "harnet_dir")

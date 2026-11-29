@@ -109,7 +109,11 @@ def sync(db: Session, copies: ChunkCopies, dry_run: bool = False) -> int:
     """Copy every stored chunk whose copy is missing. Returns how many were (or, dry, would be).
 
     Rows are compared by name, without reading their bytes; only a missing one is read and written.
+    An hour the engine scored without the chunk (it wasn't in the bucket yet, as at the switch to the
+    engine) goes back to provisional, to be scored again with it. The caller commits.
     """
+    from app.scoring.engine_scores import reopen_hours
+
     rows = db.execute(
         select(WatchChunk.id, WatchChunk.patient_id, WatchChunk.start_ms, WatchChunk.rate_hz,
                WatchChunk.samples, WatchChunk.worn_minutes)
@@ -129,5 +133,7 @@ def sync(db: Session, copies: ChunkCopies, dry_run: bool = False) -> int:
             continue
         if not dry_run:
             copies.put(row.patient_id, data, row.worn_minutes)
+            reopen_hours(db, row.patient_id, header["start_ms"],
+                         header["start_ms"] + header["samples"] * 1000 / header["rate_hz"])
         copied += 1
     return copied

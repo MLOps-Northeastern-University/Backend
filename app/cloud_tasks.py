@@ -16,8 +16,9 @@ from app.config import settings
 logger = logging.getLogger("mednova.scoring")
 
 API = "https://cloudtasks.googleapis.com/v2"
-# How long a task's call may take before Cloud Tasks counts it failed: the engine's 120 s, and some.
-DISPATCH_DEADLINE = "150s"
+# How long a task's call may take before Cloud Tasks counts it failed: two engine calls (app/engine.py,
+# TIMEOUT_S and one retry), within the API's own 300-second request timeout.
+DISPATCH_DEADLINE = "300s"
 
 
 class TaskError(RuntimeError):
@@ -45,7 +46,10 @@ def enqueue(name: str, path: str, session=None) -> bool:
             "oidcToken": {"serviceAccountEmail": settings.internal_caller, "audience": settings.internal_url},
         },
     }}
-    response = (session or _session()).post(f"{API}/{queue}/tasks", json=body, timeout=10)
+    try:
+        response = (session or _session()).post(f"{API}/{queue}/tasks", json=body, timeout=10)
+    except Exception as exc:          # network, or the credentials couldn't be refreshed
+        raise TaskError(f"couldn't reach Cloud Tasks: {type(exc).__name__}: {exc}") from exc
     if response.status_code == 409:                  # ALREADY_EXISTS: queued this minute already
         return False
     if response.status_code != 200:

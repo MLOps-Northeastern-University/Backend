@@ -123,7 +123,9 @@ class Settings(BaseSettings):
     # phone sent and can send things back. It has no sign-in.
     dev_tools: bool = False
 
-    model_config = SettingsConfigDict(env_file=".env")
+    # A setting this version doesn't have is ignored, so an older .env (MLMODEL_DIR, HARNET_DIR, ... from
+    # before the engine) still starts the API.
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     @field_validator("scoring_pace_minutes")
     @classmethod
