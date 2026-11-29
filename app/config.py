@@ -76,6 +76,17 @@ class Settings(BaseSettings):
     # hours are scored there (app/engine.py, app/scoring/engine_scores.py). Unset, score-hours
     # scores in its own process with the settings below, as before the engine.
     engine_url: str | None = None
+    # How often each patient's hours are scored through the engine, in minutes: 1, 5, 10, 15, 30
+    # or 60 (app/scoring/pace.py). A patient's own pace (Live mode sets 1) wins over this.
+    scoring_pace_minutes: int = 60
+    # The Cloud Tasks queue the once-a-minute dispatch puts each patient due in, as
+    # projects/<p>/locations/<region>/queues/<name>. Unset: the dispatch scores them itself.
+    scoring_queue: str | None = None
+    # The /internal/ calls (app/internal_auth.py): this API's own address, which their Google ID
+    # tokens are made for, and the one account they may come from (backend-scheduler). Unset:
+    # every internal call is refused.
+    internal_url: str | None = None
+    internal_caller: str | None = None
     # The MLModel repo's checkout: the Backend scores with its pipelines' own code (model_pipeline
     # and data_pipeline), so a model scores exactly as it was trained. /opt/mlmodel in the Docker
     # image; on a laptop, the checkout next to this one.
@@ -121,6 +132,13 @@ class Settings(BaseSettings):
     dev_tools: bool = False
 
     model_config = SettingsConfigDict(env_file=".env")
+
+    @field_validator("scoring_pace_minutes")
+    @classmethod
+    def check_scoring_pace(cls, value: int) -> int:
+        if value not in (1, 5, 10, 15, 30, 60):
+            raise ValueError("SCORING_PACE_MINUTES must divide the hour: 1, 5, 10, 15, 30 or 60.")
+        return value
 
     @field_validator("staff_directory")
     @classmethod

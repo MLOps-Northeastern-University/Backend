@@ -17,6 +17,7 @@ import logging
 import threading
 import time
 from datetime import datetime
+from functools import lru_cache
 
 import httpx
 
@@ -114,3 +115,15 @@ def _google_id_token(audience: str) -> str:
     import google.oauth2.id_token
 
     return google.oauth2.id_token.fetch_id_token(google.auth.transport.requests.Request(), audience)
+
+
+@lru_cache
+def _client(url: str) -> EngineClient:
+    return EngineClient(url)
+
+
+def engine_client() -> EngineClient | None:
+    """The API's one client for ENGINE_URL (it keeps its token and connections), or None when unset."""
+    from app.config import settings
+
+    return _client(settings.engine_url) if settings.engine_url else None
