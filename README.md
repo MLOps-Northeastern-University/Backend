@@ -1,6 +1,6 @@
 # Backend
 
-The server side of MedNova. It receives data from the patient app, stores it per patient, and serves it to Careportal. Later it will also run the model from MLModel on incoming data.
+The server side of MedNova. It receives data from the patient app, stores it per patient, has MLModel's inference engine score it, and serves it to Careportal.
 
 > **Status:** in development. Sign-in, enrollment, every call the patient app makes, every endpoint Careportal proposed (patients and flags, monitoring, messages, care plan, visits and notes, the admin area, and a stub of the assistant), server scoring, pushes, data deletion, migrations and a Cloud Run deploy workflow are built. A local `/dev` page shows what a phone sends and can send things back. Cloud Storage for watch data and lab PDFs comes next.
 
@@ -276,38 +276,44 @@ An invite emails a password link through Firebase, which needs `FIREBASE_WEB_API
 
 ## Scoring with the released model
 
-The server scores each Parkinson's patient's hours with the model the MLModel pipeline released, so the care portal's OFF hours are the real model's (`app/scoring/`). A new release is picked up with no change here: the Backend scores with whatever version the registry's `active.json` names.
+The server scores each Parkinson's patient's hours with the model the MLModel pipeline released, so the care portal's OFF hours are the real model's. The model runs in the **inference engine**, MLModel's own private Cloud Run service (`Model_Pipeline/serving/`), which loads whatever version the registry's `active.json` names: a new release needs no change here. The Backend decides which hours to score and when, asks the engine (`app/engine.py`), and stores what it says (`app/scoring/`).
 
-**Any model family fits.** A saved model lists the inputs it needs (`windows`, `events`, `patients`, `features`), and the Backend builds those from this database the way the data pipeline built them for training, with the pipelines' own code from the MLModel repo (`MLMODEL_DIR`), never a copy:
+```text
+phone ──chunk──▶ API ──copy──▶ gs://…-watch/chunks/ ◀──reads── engine
+                  │                                              ▲
+Cloud Scheduler ──┤ each minute: /internal/scoring/dispatch      │ ID token (backend-api's
+                  ▼                                              │ or backend-scoring's)
+            Cloud Tasks ──one per patient due──▶ API ──/v1/score─┘
+```
 
-| Input | From | How |
-|---|---|---|
-| `windows` | the watch's chunks | cut into 10-s windows at 30 Hz by `data_pipeline.sensor`, worn or not, oriented per wear bout, and mirrored as in training |
-| `events` | logged doses, check-ins | each dose's LEDD from the data pipeline's table (MedNOVA's drug names: `names: mednova` in `ledd.yaml`); check-ins scored as the diary is |
-| `patients` | the patient record | the more affected side and DBS (`PATCH /v1/staff/patients/{id}`) |
-| `features` | `wrist_hours` | the 7 hourly features, computed as each chunk arrives |
+**The chunks.** Each chunk the phone sends is kept in the database as before, and a copy goes to the watch bucket for the engine (`app/chunk_copies.py`), written first: if the copy fails, the upload answers 503 and the phone sends it again. The nightly `end-and-purge` copies any chunk missing from the bucket, so older chunks get there too.
 
-Where live data differs from training: there's no skin temperature, so the watch's own wear signal (each chunk's `worn_minutes`) stands in for the diary's worn flag; there's no diary, so a wear bout's orientation is judged on all its worn windows. A patient whose record lacks what the model needs is skipped and listed.
+**The pace.** Each patient's hours are scored every 1, 5, 10, 15, 30 or 60 minutes (`app/scoring/pace.py`), at slots from minute :16 of each hour, once the hour before has had its 15 minutes for late chunks. Each time, the engine scores the hours without a final score and the hour so far. An hour that hasn't ended is stored as provisional (`predictions.final` false) and replaced in place until its final score; a chunk that arrives after an hour's final score sends it back to provisional, to be scored again. The nightly metrics and the drift check count final scores only. **Live mode** (`PUT /v1/staff/patients/{id}/live`) sets a patient's watch to a chunk a minute and their pace to a minute, for showing the streaming.
+
+Once a minute Cloud Scheduler calls `POST /internal/scoring/dispatch`, which queues a Cloud Task per patient due; each calls `POST /internal/scoring/patients/{id}`. Both need a Google ID token for `backend-scheduler` made for the API's address (`app/internal_auth.py`); anything else gets a 401 or 403. `score-hours`, hourly at :20, is the backstop: it scores any ended hour still without a final score.
+
+Each hour is stored as a prediction with `source` `server`: P(OFF) if awake, P(asleep), P(any tremor) and every class's probability. The portal's OFF risk for an hour is P(OFF and awake), the server's where the hour has one, else the phone's.
 
 ```bash
-pip install torch==2.12.1 --index-url https://download.pytorch.org/whl/cpu
-pip install -r requirements-scoring.txt
-python -m scripts.score_hours        # hourly: every patient's ended hours not scored yet
+python -m scripts.score_hours        # the hourly backstop (needs ENGINE_URL)
 python -m scripts.check_drift        # nightly: prediction drift, and a retrain request when due
 ```
 
-Each hour is scored with the 7 days before it (the patient baseline compares the patient with their own last week), and stored as a prediction with `source` `server`: P(OFF) if awake, P(asleep), P(any tremor) and every class's probability. The portal's OFF risk for an hour is P(OFF and awake), the server's where the hour has one, else the phone's.
+To score on a laptop, run the engine's image there (MLModel `Model_Pipeline/serving/`, with `ENGINE_CHUNKS` the same folder as `WATCH_CHUNKS`) and set `ENGINE_URL=http://localhost:8080`: an engine on localhost is called without a token.
 
-**Drift.** Each night, the P(OFF) the server gave every worn hour is compared with how often the model said each P(OFF) band in training (the bundle's `stats.json` `prediction_reference`), as a PSI, stored as the night's `psi_p_off`. Over 0.25 for 3 nights in a row, each with 5+ patients and 200+ hours, a report goes to `DRIFT_REPORTS`; MLModel's drift workflow opens a GitHub issue from it, and retrains if nobody closes it within 24 hours. The Backend holds no GitHub credential.
+**Drift.** Each night, the P(OFF) the server gave every worn hour is compared with how often the model said each P(OFF) band in training (the release's `stats.json` `prediction_reference`, read by `app/scoring/release.py`), as a PSI, stored as the night's `psi_p_off`. Over 0.25 for 3 nights in a row, each with 5+ patients and 200+ hours, a report goes to `DRIFT_REPORTS`; MLModel's drift workflow opens a GitHub issue from it, and retrains if nobody closes it within 24 hours. The Backend holds no GitHub credential.
 
-The 7 wrist features are checked too, shown and never acted on: `check_drift` stores `shift_<feature>` for the released model, how many training standard deviations the mean of the night's worn hours (5+ patients, 200+ hours) has moved from the bundle's `stats.json` `features`, and prints any over 0.5. A shift hints that the watch data changed (a new watch, a firmware update); the models don't read these 7 numbers, so it never starts a retrain.
+The 7 wrist features are checked too, shown and never acted on: `check_drift` stores `shift_<feature>` for the released model, how many training standard deviations the mean of the night's worn hours (5+ patients, 200+ hours) has moved from the release's `stats.json` `features`, and prints any over 0.5. A shift hints that the watch data changed (a new watch, a firmware update); the models don't read these 7 numbers, so it never starts a retrain.
 
 | Setting | Default | What |
 |---|---|---|
-| `MLMODEL_DIR` | `../MLModel` | the MLModel checkout (`/opt/mlmodel` in the image) |
+| `ENGINE_URL` | unset | the inference engine's address; unset, nothing is scored on the server |
+| `WATCH_CHUNKS` | unset | where the chunks' copy goes (a folder, or `gs://team17-mlops-neu-watch/chunks`); unset, none |
+| `ENGINE_STORE` | unset | the engine's kept hours (`gs://team17-mlops-neu-watch/engine-store`), deleted with a purged patient's data |
+| `SCORING_PACE_MINUTES` | `60` | the pace, unless a patient's own says otherwise |
+| `SCORING_QUEUE` | unset | the Cloud Tasks queue; unset, the dispatch scores the patients due itself |
+| `INTERNAL_URL`, `INTERNAL_CALLER` | unset | the API's address, and the one account its internal calls may come from; unset, all refused |
 | `MODEL_REGISTRY`, `MODEL_FAMILY` | `gs://team17-mlops-neu-models`, `parkinsons-risk` | where the releases are |
-| `HARNET_DIR` | `gs://team17-mlops-neu-training-data/harnet10` | harnet10's weights, never in git or the image (its licence) |
-| `SCORING_CACHE_DIR` | `.scoring-cache` | the bundle, harnet10 and its feature cache on this machine |
 | `DRIFT_REPORTS` | `gs://team17-mlops-neu-training-data/drift` | where a drift report goes |
 
 ## Deployment
@@ -317,9 +323,11 @@ The Backend runs on Google Cloud, in project `team17-mlops-neu`, region `us-cent
 | What | Where |
 |---|---|
 | The API | Cloud Run service `api`, as `backend-api`; it scales to zero |
-| Scoring and the nightly jobs | Cloud Run jobs from the same image, as `backend-scoring`: `score-hours` every hour at :20, then `model-metrics`, `check-drift` and `end-and-purge` each night, started by Cloud Scheduler; `migrate` before each deploy |
+| Scoring | MLModel's inference engine (Cloud Run service `engine`), asked by the API at each patient's pace: Cloud Scheduler's `scoring-dispatch` each minute, then a task per patient due in the Cloud Tasks queue `scoring` |
+| The jobs | Cloud Run jobs from the same image, as `backend-scoring`: `score-hours` (the scoring backstop) every hour at :20, then `model-metrics`, `check-drift` and `end-and-purge` each night, started by Cloud Scheduler; `migrate` before each deploy |
 | The database | Cloud SQL `mednova-db`, database `mednova` |
-| The model | MLModel's registry, `gs://team17-mlops-neu-models`, whose `active.json` names the version the jobs score with |
+| The model | MLModel's registry, `gs://team17-mlops-neu-models`, whose `active.json` names the version the engine serves |
+| Watch data | Cloud SQL, and a copy of each chunk in `gs://team17-mlops-neu-watch/chunks` for the engine |
 | Images | Artifact Registry `ml/api:<commit>` |
 | Monitoring | The "MedNOVA Backend" dashboard, an uptime check on `/health`, and alerts that email the team (MLModel `infra/monitoring.tf`) |
 | Sign-in and pushes | Firebase, in its own project `mednova-dhruv` |
@@ -338,7 +346,7 @@ It makes Terraform's state bucket, the first image, both Terraform folders and t
 **Check it works:**
 
 - `curl "$(terraform -chdir=infra output -raw BACKEND_API_URL)/health"` from MLModel answers `{"status":"ok"}`. Not `/healthz`: on Cloud Run, Google's front end answers that path itself, with a 404.
-- A scored hour: `score-hours`' log ends with `Done: <n> hours for <m> patients.`
+- Scoring: the API's log has `POST /internal/scoring/dispatch` once a minute, and `score-hours`' log ends with `Done with <model>: <n> hours for <m> patients.`
 
 **Logs**, in Logs Explorer for `team17-mlops-neu`:
 
@@ -350,7 +358,7 @@ It makes Terraform's state bucket, the first image, both Terraform folders and t
 
 **Roll back:**
 
-- **The scoring model:** from MLModel's `Model_Pipeline/`, `MODEL_REGISTRY=gs://team17-mlops-neu-models python -m model_pipeline.steps.register rollback`. The version before the active one becomes active, and the next `score-hours` scores with it. With the five alert settings in the environment, the team gets a "Rolled back" email.
+- **The scoring model:** from MLModel's `Model_Pipeline/`, `MODEL_REGISTRY=gs://team17-mlops-neu-models python -m model_pipeline.steps.register rollback`. The version before the active one becomes active, and the engine serves it within a minute. With the five alert settings in the environment, the team gets a "Rolled back" email.
 - **The API, the jobs or a migration:** [docs/DEPLOY.md, "Rolling back"](docs/DEPLOY.md#rolling-back).
 
 ## API
@@ -457,6 +465,7 @@ Newest first. One row per merged PR.
 
 | Date | Who | What changed | PR |
 |---|---|---|---|
+| 2026-11-29 | Sam Selvaraj | Scoring through MLModel's inference engine: a copy of each chunk in the watch bucket; each patient's hours scored at their pace (1 to 60 minutes) by a once-a-minute dispatch and Cloud Tasks, through `/internal/` calls that need a Google ID token; provisional scores of the hour so far (`predictions.final`), scored again when a late chunk arrives; Live mode in the care plan; the model, PyTorch and the MLModel copy out of the image | — |
 | 2026-11-26 | Shaikh Basim | `check_drift` no longer crashes on a night with wrist hours: it read the feature shifts after its database session had closed (`DetachedInstanceError`), which failed the first scheduled `check-drift` run. A test runs the script as the job does | — |
 | 2026-11-25 | Shaikh Basim | A **Deployment** section in this README: what runs where on Google Cloud, setting it up with MLModel's `infra/bootstrap.sh`, deploying, checking it works, the log queries, and rolling back | (this PR) |
 | 2026-11-23 | Shaikh Basim | `GET /health` next to `/healthz`, and the deploy workflow checks it: on Cloud Run, Google's front end answers `/healthz` itself with a 404, so every deploy would have been reported as failed. Comments and docstrings through the app, scripts, tests and the deploy workflow on why things are as they are | (this PR) |

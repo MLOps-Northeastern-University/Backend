@@ -12,7 +12,9 @@ The workflow only changes the image. The service, the jobs, their settings (acco
 |---|---|---|---|---|
 | `api` | Cloud Run service | `backend-api` | always (scales to zero) | `uvicorn app.main:app` |
 | `migrate` | Cloud Run job | `backend-scoring` | before each deploy | `alembic upgrade head` |
-| `score-hours` | Cloud Run job | `backend-scoring` | hourly, at :20 | `python -m scripts.score_hours` |
+| `score-hours` | Cloud Run job | `backend-scoring` | hourly, at :20 | `python -m scripts.score_hours` (the scoring backstop) |
+| `scoring-dispatch` | Cloud Scheduler | `backend-scheduler` | every minute | `POST /internal/scoring/dispatch` on `api` |
+| `scoring` | Cloud Tasks queue | `backend-scheduler` | per patient due | `POST /internal/scoring/patients/{id}` on `api` |
 | `model-metrics` | Cloud Run job | `backend-scoring` | nightly, 02:00 UTC | `python -m scripts.compute_model_metrics` |
 | `check-drift` | Cloud Run job | `backend-scoring` | nightly, 02:30 UTC | `python -m scripts.check_drift` |
 | `end-and-purge` | Cloud Run job | `backend-scoring` | nightly, 03:00 UTC | `python -m scripts.end_and_purge` |
@@ -98,9 +100,9 @@ In GitHub: **Settings → Secrets and variables → Actions**. The variables are
 
 The email after each deploy uses the same five secrets as MLModel's alerts, with the same Gmail app password: `ALERT_EMAIL`, `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER` and `SMTP_PASSWORD`. Without them the email is skipped, and a failed email never fails the deploy.
 
-## 6. The MLModel code in the image
+## 6. The inference engine
 
-Scoring runs the MLModel pipelines' own code (`app/scoring/pipelines.py`), copied into the image at build time. `deploy.yml` pins the MLModel commit in `MLMODEL_REF`. To bring in an MLModel change, change that commit in a PR; the merge to `main` deploys it. Never use `main`, the Dockerfile's default: MLModel's `main` still has the old code.
+The image has no model and no MLModel code: MLModel's inference engine (Cloud Run service `engine`, MLModel `infra/engine.tf`) loads and runs the released model, and the API and `score-hours` call it with a Google ID token for their own accounts, the only ones allowed to (`run.invoker`). Its address reaches the Backend as `ENGINE_URL` (MLModel `infra/scoring.tf`), with the watch bucket's folders, the queue and the internal callers' account. The engine has to be running before this Backend is deployed, or nothing is scored.
 
 ## 7. The first admin
 
@@ -117,5 +119,5 @@ Images are tagged with the commit they were built from. To list them: `gcloud ar
 - **The API:** in the Cloud Run console, send 100% of traffic to the previous revision, or run `gcloud run services update-traffic api --to-revisions <revision>=100 --region us-central1`. Later deploys then get no traffic until `gcloud run services update-traffic api --to-latest --region us-central1`.
 - **The jobs:** `gcloud run jobs update <job> --image <older image> --region us-central1`.
 - **A phone model:** Rollback in the care portal's admin area (`POST /v1/admin/models/{id}/rollback`).
-- **The server's scoring model:** point the MLModel registry's `active.json` back at the previous version; the next hourly run uses it.
+- **The server's scoring model:** point the MLModel registry's `active.json` back at the previous version; the engine serves it within a minute.
 - **A migration:** `alembic downgrade -1` from a laptop connected to the database (Cloud SQL Auth Proxy). Check the migration's `downgrade()` first.
