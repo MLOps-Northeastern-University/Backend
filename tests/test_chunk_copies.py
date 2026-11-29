@@ -140,3 +140,79 @@ def test_in_a_bucket_the_copies_go_under_its_prefix(monkeypatch):
     assert copies.paths("p-1") == {path}
     assert copies.paths("p-10") == set()                            # not p-1's prefix with more after it
     assert copies.delete_patient("p-1") == 1 and bucket.objects == {}
+
+
+# ---- what the engine keeps, and the nightly purge ---------------------------------------------------------
+
+def test_the_engines_hours_of_a_patient_go_under_every_key(tmp_path):
+    from app.engine_store import delete_patient
+
+    store = tmp_path / "engine-store"
+    for key in ("h1-w1-c1", "h2-w1-c1"):
+        for patient, hours in (("p-1", 3), ("p-2", 1)):
+            folder = store / key / patient
+            folder.mkdir(parents=True)
+            for h in range(hours):
+                (folder / f"20251025T0{h}.npz").write_bytes(b"x")
+
+    assert delete_patient(str(store), "p-1") == 6
+    assert sorted(p.relative_to(store).as_posix() for p in store.rglob("*.npz")) == \
+        ["h1-w1-c1/p-2/20251025T00.npz", "h2-w1-c1/p-2/20251025T00.npz"]
+    assert delete_patient(str(store), "p-1") == 0
+
+
+class FakeListing(list):
+    def __init__(self, items, prefixes):
+        super().__init__(items)
+        self.prefixes = prefixes
+
+
+class FakeStoreBucket(FakeBucket):
+    def list_blobs(self, bucket_name, prefix="", delimiter=None):
+        names = sorted(n for n in self.objects if n.startswith(prefix))
+        if delimiter:
+            return FakeListing([], {prefix + n[len(prefix):].split("/")[0] + "/" for n in names})
+        return [FakeBlob(self, n) for n in names]
+
+
+def test_in_a_bucket_the_engines_hours_go_too(monkeypatch):
+    from app import engine_store
+
+    bucket = FakeStoreBucket()
+    bucket.objects = {f"engine-store/{key}/{p}/20251025T08.npz": b"x"
+                      for key in ("h1-w1-c1", "h2-w1-c1") for p in ("p-1", "p-10")}
+    monkeypatch.setattr(engine_store, "_bucket", lambda name: bucket)
+
+    assert engine_store.delete_patient("gs://team-watch/engine-store", "p-1") == 2
+    assert sorted(bucket.objects) == ["engine-store/h1-w1-c1/p-10/20251025T08.npz",
+                                      "engine-store/h2-w1-c1/p-10/20251025T08.npz"]
+
+
+def test_the_nightly_job_copies_whats_missing_and_purges_both(client, db, sign_in, patient_user, tmp_path,
+                                                              monkeypatch, capsys):
+    import runpy
+    import sys
+
+    from app import retention
+
+    monkeypatch.setattr(settings, "watch_chunks", None)
+    patient = enrolled(client, db, sign_in, patient_user)
+    client.post("/v1/me/watch-chunks", json=watch_chunk(start_ms=START_MS))       # stored with no copy
+    copies = ChunkCopies(str(tmp_path / "chunks"))
+    store = tmp_path / "engine-store" / "h1-w1-c1" / str(patient.id)
+    store.mkdir(parents=True)
+    (store / "20251025T08.npz").write_bytes(b"x")
+    monkeypatch.setattr(settings, "watch_chunks", copies.root)
+    monkeypatch.setattr(settings, "engine_store", str(tmp_path / "engine-store"))
+    monkeypatch.setattr(sys, "argv", ["end_and_purge", "--dry-run"])
+
+    runpy.run_module("scripts.end_and_purge", run_name="__main__")             # nothing due: copies only
+    assert "Would copy 1 watch chunk" in capsys.readouterr().out and copies.paths(patient.id) == set()
+    monkeypatch.setattr(sys, "argv", ["end_and_purge"])
+    runpy.run_module("scripts.end_and_purge", run_name="__main__")
+    assert len(copies.paths(patient.id)) == 1
+
+    monkeypatch.setattr(retention, "due_for_purge", lambda session: [session.get(type(patient), patient.id)])
+    runpy.run_module("scripts.end_and_purge", run_name="__main__")
+    assert copies.paths(patient.id) == set() and not store.exists()
+    assert db.scalar(select(func.count(WatchChunk.id))) == 0

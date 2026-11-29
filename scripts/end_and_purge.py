@@ -3,8 +3,9 @@ DATA_RETENTION_DAYS after monitoring ended (app/retention.py). Safe to run again
 
 It also keeps the inference engine's copy of the watch chunks whole (app/chunk_copies.py, when
 WATCH_CHUNKS is set): first any stored chunk whose copy is missing is copied, then a purged
-patient's copies go with their rows. Copied first, so a purge whose commit fails leaves rows and
-copies to try again the next night, never copies of deleted rows.
+patient's copies go with their rows, and so does what the engine kept of their hours
+(ENGINE_STORE). Copied first, so a purge whose commit fails leaves rows and copies to try again
+the next night, never copies of deleted rows.
 
 Usage:
     python -m scripts.end_and_purge             # do it
@@ -14,7 +15,9 @@ import logging
 import sys
 
 from app.chunk_copies import chunk_copies, sync
+from app.config import settings
 from app.db import SessionLocal
+from app.engine_store import delete_patient as delete_engine_hours
 from app.push import notify_token
 from app.retention import due_for_purge, purge_patient, window_ended
 
@@ -28,8 +31,11 @@ with SessionLocal() as db:
     patients = due_for_purge(db)
     counts = {}
     for patient in patients:
-        if copies is not None and not dry_run:
-            copies.delete_patient(patient.id)
+        if not dry_run:
+            if copies is not None:
+                copies.delete_patient(patient.id)
+            if settings.engine_store:
+                delete_engine_hours(settings.engine_store, patient.id)
         counts[patient.id] = purge_patient(db, patient)
     if dry_run:
         db.rollback()

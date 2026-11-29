@@ -70,6 +70,9 @@ class Settings(BaseSettings):
     # folder, or gs://<project>-watch/chunks on Cloud Run. Unset: no copy, as on a laptop
     # without the engine. The chunks themselves stay in the database either way.
     watch_chunks: str | None = None
+    # Where the engine keeps its summary of each scored hour (gs://<project>-watch/engine-store on
+    # Cloud Run): a purged patient's goes with their data (app/engine_store.py). Unset: nothing to delete.
+    engine_store: str | None = None
 
     # ---- scoring with the released model (app/scoring/) ----
     # The inference engine's address (Cloud Run service engine, MLModel infra/engine.tf): the
