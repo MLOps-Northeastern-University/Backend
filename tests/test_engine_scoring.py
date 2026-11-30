@@ -312,3 +312,12 @@ def test_the_nightly_sync_sends_hours_scored_without_a_chunk_back(client, db, pa
     db.commit()
     db.expire_all()
     assert db.scalars(select(Prediction)).one().final is False
+
+
+def test_an_hours_windows_are_stored_with_it(db, patient):
+    hour = NOW.replace(minute=0) - H
+    scored = answer([hour], final=True)
+    scored["hours"][0]["windows"] = {"t": [0.0, 10.0], "p_off": [0.2, 0.4], "p_asleep": [0.0, 0.1]}
+    save_scores(db, patient, scored, NOW)
+    db.commit()
+    assert stored(db, patient)[0].output["windows"] == {"t": [0.0, 10.0], "p_off": [0.2, 0.4], "p_asleep": [0.0, 0.1]}

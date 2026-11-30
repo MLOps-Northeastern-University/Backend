@@ -292,7 +292,9 @@ Cloud Scheduler ──┤ each minute: /internal/scoring/dispatch      │ ID to
 
 Once a minute Cloud Scheduler calls `POST /internal/scoring/dispatch`, which queues a Cloud Task per patient due; each calls `POST /internal/scoring/patients/{id}`. Both need a Google ID token for `backend-scheduler` made for the API's address (`app/internal_auth.py`); anything else gets a 401 or 403. `score-hours`, hourly at :20, is the backstop: it scores any ended hour still without a final score.
 
-Each hour is stored as a prediction with `source` `server`: P(OFF) if awake, P(asleep), P(any tremor) and every class's probability. The portal's OFF risk for an hour is P(OFF and awake), the server's where the hour has one, else the phone's.
+Each hour is stored as a prediction with `source` `server`: P(OFF) if awake, P(asleep), P(any tremor) and every class's probability, and, for a model that scores windows, every worn 10-s window's P(OFF) if awake and P(asleep). The portal's OFF risk for an hour is P(OFF and awake), the server's where the hour has one, else the phone's.
+
+**What the portal gets.** The day view (`GET /v1/staff/patients/{id}/monitoring/days/{day}`) sends each scored hour, with `provisional` true while it's the hour so far, and `windows`: every worn 10-s window the engine judged that day, as seconds from the day's start and P(OFF and awake) on the same 0 to 4 scale as the hours. The portal's timeline groups them by how far it's zoomed in (10-minute steps for the day, down to single windows). Hours only the phone scored have no windows and keep their hourly point.
 
 ```bash
 python -m scripts.score_hours        # the hourly backstop (needs ENGINE_URL)
@@ -465,6 +467,7 @@ Newest first. One row per merged PR.
 
 | Date | Who | What changed | PR |
 |---|---|---|---|
+| 2026-11-29 | Sam Selvaraj | The portal's day view sends every 10-s window the engine judged (`windows`: offsets from the day's start and the tremor-scale value), so the timeline zooms from hours down to single windows; each hour also says whether its score is `provisional` (the hour so far). The windows are stored with each hour's prediction | — |
 | 2026-11-29 | Sam Selvaraj | Scoring through MLModel's inference engine: a copy of each chunk in the watch bucket; each patient's hours scored at their pace (1 to 60 minutes) by a once-a-minute dispatch and Cloud Tasks, through `/internal/` calls that need a Google ID token; provisional scores of the hour so far (`predictions.final`), scored again when a late chunk arrives; Live mode in the care plan; the model, PyTorch and the MLModel copy out of the image | — |
 | 2026-11-26 | Shaikh Basim | `check_drift` no longer crashes on a night with wrist hours: it read the feature shifts after its database session had closed (`DetachedInstanceError`), which failed the first scheduled `check-drift` run. A test runs the script as the job does | — |
 | 2026-11-25 | Shaikh Basim | A **Deployment** section in this README: what runs where on Google Cloud, setting it up with MLModel's `infra/bootstrap.sh`, deploying, checking it works, the log queries, and rolling back | (this PR) |
