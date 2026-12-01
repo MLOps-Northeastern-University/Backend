@@ -2,15 +2,17 @@
 
     POST /internal/scoring/dispatch              Cloud Scheduler, once a minute: queue the patients due
     POST /internal/scoring/patients/{id}         Cloud Tasks, one per patient due: score them now
+    POST /internal/alerts                        Pub/Sub push: a Cloud Monitoring incident or a CI alert
 
-Both need a Google ID token for INTERNAL_CALLER (app/internal_auth.py). Hidden from the API's docs.
+All need a Google ID token for INTERNAL_CALLER (app/internal_auth.py). Hidden from the API's docs.
 """
 import logging
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Body, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
+from app import system_alerts
 from app.cloud_tasks import TaskError, enqueue
 from app.config import settings
 from app.db import get_db
@@ -84,3 +86,17 @@ def score_one(patient_id: UUID, db: Session = Depends(get_db)):
     except EngineError as exc:
         db.rollback()
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, f"The engine couldn't score: {exc}") from None
+
+
+@router.post("/alerts")
+def receive_alert(envelope: dict = Body(...), db: Session = Depends(get_db)):
+    """A system alert from the ops-alerts topic (app/system_alerts.py). A message it can't read is
+    acknowledged (200) and logged, so Pub/Sub doesn't push it again forever."""
+    try:
+        alert = system_alerts.from_pubsub(db, envelope)
+    except system_alerts.AlertMessageError as exc:
+        db.rollback()
+        logger.warning("dropped an alert message: %s", exc)
+        return {"stored": False, "reason": str(exc)}
+    db.commit()
+    return {"stored": True, "key": alert.key, "state": alert.state}

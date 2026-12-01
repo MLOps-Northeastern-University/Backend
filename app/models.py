@@ -594,6 +594,37 @@ class Alert(Base):
     reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
+class SystemAlert(Base):
+    """Something wrong with the service, not with a patient, for the admin area's Monitoring page:
+    a Cloud Monitoring incident (its alert policies, MLModel infra/monitoring.tf), a CI or pipeline
+    alert, or the nightly drift check. One row per incident, kept open until it closes. It holds no
+    patient data (app/system_alerts.py)."""
+
+    __tablename__ = "system_alerts"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    # Where it came from, so a repeat updates the same row: monitoring:<incident id>, ci:<key>,
+    # drift:<model id>
+    key: Mapped[str] = mapped_column(String(200), unique=True)
+    # monitoring, ci or drift
+    source: Mapped[str] = mapped_column(String(20), index=True)
+    # The alert policy's name, like "A Backend job failed", or what CI or the drift check said
+    title: Mapped[str] = mapped_column(String(200))
+    detail: Mapped[str | None] = mapped_column(String(1000))
+    # critical, warning or info
+    severity: Mapped[str] = mapped_column(String(20), default="warning")
+    # open or closed
+    state: Mapped[str] = mapped_column(String(20), default="open", index=True)
+    opened_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, index=True)
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # The incident, logs or workflow run to look at
+    url: Mapped[str | None] = mapped_column(String(1000))
+    # An admin saw it: who and when (the row stays open until its source closes it)
+    acknowledged_by: Mapped[str | None] = mapped_column(String(100))
+    acknowledged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
+
+
 class StaffThreadRead(Base):
     """When the care team last read a patient's conversation in the care portal,
     so the inbox can count what the patient sent since. One row per patient:

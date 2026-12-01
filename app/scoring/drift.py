@@ -132,8 +132,55 @@ def check(db: Session, released, night: date) -> dict:
     metric = check_night(db, released, night)
     nights = drift_nights(db, released.model_id, night) if metric is not None else None
     report = write_report(released, night, nights) if nights else None
+    record_alert(db, released, night, metric, report)
     return {"psi": None if metric is None else metric.value, "hours": 0 if metric is None else metric.count,
             "report": report}
+
+
+def nights_over(db: Session, model_id: str, night: date) -> int:
+    """How many nights in a row, up to night, psi_p_off has been over the limit (up to MIN_NIGHTS)."""
+    count = 0
+    for i in range(MIN_NIGHTS):
+        m = db.scalar(select(ModelMetric).where(ModelMetric.model_id == model_id, ModelMetric.name == METRIC,
+                                                ModelMetric.night == night - timedelta(days=i)))
+        if m is None or m.value is None or m.value <= PSI_LIMIT:
+            break
+        count += 1
+    return count
+
+
+def record_alert(db: Session, released, night: date, metric: ModelMetric | None, report: str | None) -> None:
+    """Keep the admin area's drift alert (app/system_alerts.py) in step with tonight's check: open
+    while psi_p_off is over the limit, closed once it's back under. And say so when drift can't be
+    checked at all (a release without a prediction reference)."""
+    from app import system_alerts
+
+    unchecked = f"drift-unchecked:{released.model_id}"
+    if metric is None and reference_stats(released.stats) is None:
+        system_alerts.upsert(db, key=unchecked, source="drift", severity="info",
+                             title=f"Drift isn't checked for {released.model_id}",
+                             detail="Its stats.json has no prediction_reference (it was exported before the "
+                                    "export wrote one). A release trained since then has it.")
+        db.commit()
+        return
+    system_alerts.close(db, unchecked)
+    key = f"drift:{released.model_id}"
+    if metric is not None and metric.value is not None and metric.value > PSI_LIMIT:
+        over = nights_over(db, released.model_id, night)
+        if report:
+            system_alerts.upsert(db, key=key, source="drift", severity="critical", url=report,
+                                 title=f"Drift report: a retrain is requested for {released.model_id}",
+                                 detail=f"psi_p_off over {PSI_LIMIT} for {MIN_NIGHTS} nights in a row "
+                                        f"({metric.value:.3f} on {night}). MLModel's Drift workflow opens an "
+                                        "issue; the retrain starts 24 h later unless it's closed.")
+        else:
+            system_alerts.upsert(db, key=key, source="drift", severity="warning",
+                                 title=f"psi_p_off over {PSI_LIMIT} for {over} night{'s' if over != 1 else ''}",
+                                 detail=f"{metric.value:.3f} on {night}. {MIN_NIGHTS} nights in a row, each with "
+                                        f"{MIN_PATIENTS}+ patients, write a drift report and ask for a retrain.")
+    elif metric is not None and metric.value is not None:
+        system_alerts.close(db, key)
+    db.commit()
 
 
 def check_features(db: Session, released, night: date) -> list[ModelMetric]:
