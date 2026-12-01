@@ -59,6 +59,20 @@ class EngineClient:
         """What the engine serves: {"model_id", "version", "candidate", "needs", ...}."""
         return self._call("GET", "/v1/model")
 
+    def status(self, timeout_s: float = 5.0) -> dict:
+        """/v1/model once, with no retries, for the admin area: what it serves, or why it serves
+        nothing. A 503 (no model ready) has the same fields as a 200, with "ready": false."""
+        try:
+            response = self.http.get(self.url + "/v1/model", headers=self._headers(), timeout=timeout_s)
+        except httpx.HTTPError as exc:
+            raise EngineError(f"the engine didn't answer: {type(exc).__name__}: {exc}") from None
+        if response.status_code in (200, 503):
+            try:
+                return response.json()
+            except ValueError:
+                pass
+        raise EngineError(f"the engine answered {response.status_code}: {_detail(response)}")
+
     def score(self, patient_id, affected_side: str | None, hours: list[datetime]) -> dict:
         """Score up to MAX_HOURS hours of the patient's (UTC hour starts; the current one may be among them)."""
         if len(hours) > MAX_HOURS:

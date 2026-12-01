@@ -40,6 +40,8 @@ AuditAction = Literal[
     # For Careportal's proposed alerts and new enrollment code (its openapi/PROPOSED.md)
     "alert.reviewed",
     "enrollment.code_reissued",
+    # The admin area's Monitoring page (app/routers/monitoring.py)
+    "system_alert.acknowledged",
 ]
 
 

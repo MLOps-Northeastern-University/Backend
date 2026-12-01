@@ -70,3 +70,35 @@ def _release(version: int) -> Release:
         stats = {}
     return Release(version=version, model_id=manifest.get("model_id") or f"{settings.model_family}-v{version}",
                    candidate=manifest.get("candidate", ""), stats=stats)
+
+
+# ---- every version, for the admin area's Releases ---------------------------------------------
+
+def read_json(location: str) -> dict | None:
+    """A JSON file from the registry, or None when it isn't there or can't be read."""
+    try:
+        return json.loads(read_text(location))
+    except Exception:
+        return None
+
+
+def registry_versions() -> list[int]:
+    """The version numbers with a folder (v<N>/) in the registry, oldest first."""
+    family = _join(settings.model_registry, settings.model_family)
+    names: set[str] = set()
+    if family.startswith("gs://"):
+        from google.cloud import storage
+
+        bucket, _, prefix = family.removeprefix("gs://").partition("/")
+        blobs = storage.Client().list_blobs(bucket, prefix=prefix.rstrip("/") + "/", delimiter="/")
+        list(blobs)                                   # the prefixes fill in as the pages are read
+        names = {p.rstrip("/").rsplit("/", 1)[-1] for p in blobs.prefixes}
+    elif Path(family).is_dir():
+        names = {p.name for p in Path(family).iterdir() if p.is_dir()}
+    return sorted(int(n[1:]) for n in names if n.startswith("v") and n[1:].isdigit())
+
+
+def version_files(version: int) -> dict:
+    """A version's manifest, metrics and bias report, each None when the release has none."""
+    folder = _join(settings.model_registry, settings.model_family, f"v{version}")
+    return {name: read_json(_join(folder, f"{name}.json")) for name in ("manifest", "metrics", "bias", "stats")}

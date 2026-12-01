@@ -101,6 +101,9 @@ class Settings(BaseSettings):
     # Where the nightly drift check writes a report when a retrain is due (a folder or gs:// path).
     # MLModel's drift workflow turns each into a GitHub issue (24 h to reject, then it retrains).
     drift_reports: str = "gs://team17-mlops-neu-training-data/drift"
+    # The hosted MLflow server (MLModel infra), so the admin area can link each release to its run.
+    # Unset: the run id is shown without a link.
+    mlflow_url: str | None = None
 
     # ---- care portal and patient app ----
     # Send push notifications (Firebase Cloud Messaging) to the patient app: a type only, never
