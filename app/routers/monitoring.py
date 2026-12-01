@@ -289,13 +289,17 @@ def monitoring_alerts(state: Literal["open", "closed"] | None = None,
 @router.post("/alerts/{alert_id}/acknowledge", response_model=SystemAlertOut,
              responses={**ERRORS, 404: {"description": "No such alert"}})
 def acknowledge_alert(alert_id: UUID, admin: dict = Depends(current_admin), db: Session = Depends(get_db)):
-    """Mark an alert as seen. It stays open until its source closes it (an incident that ends)."""
+    """Mark an alert as seen. An incident or a drift alert stays open until its source closes it (the
+    incident ends, drift goes back under the line); a CI alert has nothing that would close it, so seeing
+    it closes it."""
     alert = db.get(SystemAlert, alert_id)
     if alert is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No such alert.")
     if alert.acknowledged_at is None:
         alert.acknowledged_by = (admin.get("name") or admin.get("email") or "An admin")[:100]
         alert.acknowledged_at = utc_now()
+        if alert.source == "ci" and alert.state == "open":
+            alert.state, alert.closed_at = "closed", alert.acknowledged_at
         record(db, admin, "system_alert.acknowledged", detail=alert.title)
         db.commit()
     return _alert_out(alert)

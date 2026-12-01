@@ -128,6 +128,9 @@ def test_a_ci_alert_is_kept_and_an_unreadable_message_is_dropped(client, interna
     assert garbage.status_code == 200 and garbage.json()["stored"] is False
     shown = client.get("/v1/admin/monitoring/alerts?source=ci", headers=ADMIN).json()["alerts"]
     assert [a["title"] for a in shown] == ["Model run: candidate failed its gates"]
+    # Nothing would ever close a CI alert, so acknowledging it does.
+    done = client.post(f"/v1/admin/monitoring/alerts/{shown[0]['id']}/acknowledge", headers=ADMIN).json()
+    assert done["state"] == "closed" and done["closed_at"] == done["acknowledged_at"]
 
 
 def test_acknowledging_keeps_it_open_and_is_audited(client, db, internal_calls):
