@@ -419,6 +419,9 @@ Every request except `/health` and `/healthz` sends `Authorization: Bearer <Fire
 | `GET /v1/admin/audit` | Careportal admin | Who did what: IDs only |
 | `GET /v1/admin/models`, `POST .../{id}/rollout`, `POST .../{id}/rollback` | Careportal admin | Phone model families: live version, canary, health, drift |
 | `GET`, `PUT /v1/admin/settings` | Careportal admin | Clinic name, default monitoring days and alert thresholds |
+| `GET /v1/admin/monitoring/status`, `.../metrics`, `.../scoring`, `.../releases`, `.../drift-reports` | Careportal admin (Monitoring) | The scoring model: engine status, nightly `model_metrics`, hours scored, every registry version with its test results and bias checks, drift reports |
+| `GET /v1/admin/monitoring/alerts`, `POST .../alerts/{id}/acknowledge` | Careportal admin (Monitoring) | System alerts: Cloud Monitoring incidents, CI alerts and drift, one row each |
+| `POST /internal/alerts` | Pub/Sub push (the ops-alerts topic) | A Cloud Monitoring incident or a CI alert, kept as a system alert (Google ID token, as the other `/internal/` calls) |
 
 Staff endpoints need a `nurse` or `doctor` role; `/v1/admin` needs `admin`, and admins see no patient data. A staff member's row in the `staff` table is made at their first sign-in; once an admin has changed it, its role and "turned off" win over the Firebase token at once.
 
@@ -467,6 +470,7 @@ Newest first. One row per merged PR.
 
 | Date | Who | What changed | PR |
 |---|---|---|---|
+| 2026-12-01 | Sam Selvaraj | The admin area's Monitoring page: `/v1/admin/monitoring/*` gives the engine's status, the released model's nightly `model_metrics`, hours scored, every registry version with its test results and bias checks, and drift reports. System alerts (`system_alerts`) from Cloud Monitoring incidents and CI alerts (`POST /internal/alerts`, a Pub/Sub push) and from the nightly drift check, which also says when a release can't be checked; admins acknowledge them, audited | — |
 | 2026-11-29 | Sam Selvaraj | The portal's day view sends every 10-s window the engine judged (`windows`: offsets from the day's start and the tremor-scale value), so the timeline zooms from hours down to single windows; each hour also says whether its score is `provisional` (the hour so far). The windows are stored with each hour's prediction | — |
 | 2026-11-29 | Sam Selvaraj | Scoring through MLModel's inference engine: a copy of each chunk in the watch bucket; each patient's hours scored at their pace (1 to 60 minutes) by a once-a-minute dispatch and Cloud Tasks, through `/internal/` calls that need a Google ID token; provisional scores of the hour so far (`predictions.final`), scored again when a late chunk arrives; Live mode in the care plan; the model, PyTorch and the MLModel copy out of the image | — |
 | 2026-11-26 | Shaikh Basim | `check_drift` no longer crashes on a night with wrist hours: it read the feature shifts after its database session had closed (`DetachedInstanceError`), which failed the first scheduled `check-drift` run. A test runs the script as the job does | — |

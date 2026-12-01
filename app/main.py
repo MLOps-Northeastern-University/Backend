@@ -8,6 +8,7 @@ from app.routers import (
     admin,
     assistant,
     internal,
+    monitoring,
     patient_app,
     staff_appointments,
     staff_care,
@@ -41,6 +42,7 @@ app.include_router(staff_care.router)
 app.include_router(visits.router)
 app.include_router(assistant.router)
 app.include_router(admin.router)
+app.include_router(monitoring.router)
 app.include_router(internal.router)
 
 if settings.dev_auth:
