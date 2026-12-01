@@ -12,6 +12,7 @@ against this API without changes:
     GET  /v1/staff/patients/{id}/monitoring/summary
     GET  /v1/staff/patients/{id}/monitoring/days/{day}
     GET  /v1/staff/patients/{id}/monitoring/trend
+    GET  /v1/staff/patients/{id}/monitoring/raw       the newest raw wrist samples, thinned to 25 Hz
 
 What the patient says in the conversation is their messages from the app
 (POST /v1/me/messages) and their call back requests. Appointment requests are
@@ -28,6 +29,7 @@ from typing import Literal
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
+import numpy as np
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, select
@@ -38,6 +40,7 @@ from app.auth import current_staff
 from app.db import get_db
 from app.model_metrics import OFF_CUTOFF, newest_per_hour, off_risk
 from app.push import notify
+from app.watch import BadChunk, read_chunk
 from app.models import (
     DoseEvent as DoseRow,
     Message as MessageRow,
@@ -201,6 +204,27 @@ class MonitoringTrend(BaseModel):
     timezone: str
     off_hours_baseline: float | None
     days: list[TrendDay]
+
+
+class RawChunk(BaseModel):
+    client_id: str
+    start: datetime
+    end: datetime
+    samples: int
+    rate_hz: int
+    worn_minutes: int
+    received_at: datetime
+
+
+class RawMovement(BaseModel):
+    wrist: str | None
+    units: str = "g"
+    rate_hz: int
+    start_ms: int
+    x: list[float | None]
+    y: list[float | None]
+    z: list[float | None]
+    chunks: list[RawChunk]
 
 
 class DoseResponsePoint(BaseModel):
@@ -758,6 +782,67 @@ def response_points(db: Session, patient_id: UUID, name: str, start: datetime, e
         if values
     ]
     return points, counted
+
+
+RAW_RATE_HZ = 25
+
+
+@router.get("/patients/{patient_id}/monitoring/raw", response_model=RawMovement, responses=STAFF_ERRORS)
+def monitoring_raw(
+    patient_id: UUID,
+    minutes: int = Query(default=30, ge=1, le=60),
+    staff: dict = Depends(current_staff),
+    db: Session = Depends(get_db),
+):
+    """The raw wrist samples of the chunks that ended in the last `minutes` minutes, in g and
+    thinned to at most 25 a second, joined in time order. A gap between chunks is null."""
+    patient = get_patient(db, patient_id)
+    since = utc_now() - timedelta(minutes=minutes)
+    rows = db.scalars(
+        select(WatchChunk)
+        .where(WatchChunk.patient_id == patient.id, WatchChunk.end >= since)
+        .order_by(WatchChunk.start_ms, WatchChunk.end)
+    ).all()
+
+    # (first grid slot, x, y, z in g) for each chunk that can be read
+    pieces = []
+    used = []
+    for row in rows:
+        try:
+            header, xyz = read_chunk(row.data)
+        except BadChunk:
+            continue
+        step = max(1, header["rate_hz"] // RAW_RATE_HZ)
+        kept = xyz[::step].astype(float) / header["counts_per_g"]
+        # Each kept sample sits on the 25 Hz grid at its own time; under 25 Hz it is the nearest slot
+        times = header["start_ms"] + np.arange(0, header["samples"], step) * 1000 / header["rate_hz"]
+        pieces.append((times, kept))
+        used.append(row)
+    if not pieces:
+        return RawMovement(wrist=None, rate_hz=RAW_RATE_HZ, start_ms=0, x=[], y=[], z=[], chunks=[])
+
+    start_ms = int(min(t[0] for t, _ in pieces))
+    slots = [np.rint((t - start_ms) * RAW_RATE_HZ / 1000).astype(int) for t, _ in pieces]
+    grid = np.full((int(max(s[-1] for s in slots)) + 1, 3), np.nan)
+    for slot, (_, kept) in zip(slots, pieces):
+        grid[slot] = kept  # later chunks win where two overlap
+    values = np.where(np.isnan(grid), None, np.round(grid, 5)).tolist()
+
+    return RawMovement(
+        wrist=used[-1].wrist,
+        rate_hz=RAW_RATE_HZ,
+        start_ms=start_ms,
+        x=[v[0] for v in values],
+        y=[v[1] for v in values],
+        z=[v[2] for v in values],
+        chunks=[
+            RawChunk(
+                client_id=r.client_id, start=as_utc(r.start), end=as_utc(r.end), samples=r.samples,
+                rate_hz=r.rate_hz, worn_minutes=r.worn_minutes, received_at=as_utc(r.received_at),
+            )
+            for r in used
+        ],
+    )
 
 
 @router.get("/patients/{patient_id}/monitoring/dose-response", response_model=DoseResponse, responses=STAFF_ERRORS)
