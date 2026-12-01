@@ -62,6 +62,7 @@ def night_p_off(db: Session, model_id: str, night: date) -> tuple[np.ndarray, in
     start = datetime.combine(night, time(), UTC)
     rows = db.scalars(
         select(Prediction).where(Prediction.source == "server", Prediction.model_id == model_id,
+                                 Prediction.final.is_(True),
                                  Prediction.hour_start >= start, Prediction.hour_start < start + timedelta(days=1))
     ).all()
     worn = [p for p in rows if isinstance(p.output, dict) and p.output.get("p_off") is not None]

@@ -1,7 +1,18 @@
 import uuid
 from datetime import UTC, date, datetime
 
-from sqlalchemy import JSON, BigInteger, Date, DateTime, Float, ForeignKey, LargeBinary, String, UniqueConstraint
+from sqlalchemy import (
+    JSON,
+    BigInteger,
+    Date,
+    DateTime,
+    Float,
+    ForeignKey,
+    LargeBinary,
+    String,
+    UniqueConstraint,
+    true,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db import Base
@@ -46,7 +57,7 @@ class Patient(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
     # Parkinson's only, set by the care team; model inputs for the models that need them
-    # (app/scoring/inputs.py). The side Parkinson's affects more, left or right: the watch goes on
+    # (the inference engine, sent by app/scoring/engine_scores.py). The side Parkinson's affects more, left or right: the watch goes on
     # that wrist, and the model reads every wrist as a left one. Whether they have deep brain
     # stimulation. Empty for other conditions, or until set.
     affected_side: Mapped[str | None] = mapped_column(String(5))
@@ -99,6 +110,10 @@ class Enrollment(Base):
     # How the watch records, Parkinson's only: {"rate_hz": 100, "chunk_minutes": 10, ...}.
     # Empty means the app's defaults.
     watch_settings: Mapped[dict | None] = mapped_column(JSON)
+    # How often the server scores this patient's hours, in minutes (1 to 60): the hour so far is
+    # scored again at this pace, as a provisional score, until the hour ends and gets its final
+    # one. Empty means SCORING_PACE_MINUTES. Live mode in the care portal sets 1.
+    scoring_pace_minutes: Mapped[int | None] = mapped_column()
 
     # Which phone model this patient gets (app/phone_models.py). None means the
     # pack's default, "" means none. The previous one can still be downloaded,
@@ -362,10 +377,14 @@ class Prediction(Base):
     hour_start: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # phone, or server for the server's own run of the same model
     source: Mapped[str] = mapped_column(String(10), default="phone")
-    # The phone's model gives a list ([off_risk]). The hourly score-hours job writes a dict
-    # instead ({"worn", "probs", "p_off", "p_asleep", "p_any_tremor"}, app/scoring/outputs.py):
+    # The phone's model gives a list ([off_risk]). The server's scores (the inference engine's) are
+    # a dict instead ({"worn", "probs", "p_off", "p_asleep", "p_any_tremor"}, app/scoring/engine_scores.py):
     # JSON holds either, and model_metrics.off_risk reads both.
     output: Mapped[list | None] = mapped_column(JSON)
+    # False for the server's score of an hour that hadn't ended (plus its grace minutes) when it was
+    # scored: the hour so far, replaced in place as the hour goes on and then by the final score.
+    # The nightly metrics and the drift check count final scores only. The phone's are always final.
+    final: Mapped[bool] = mapped_column(default=True, server_default=true())
     # The item as sent. A phone's may carry the model's inputs, latency_ms and nudged, which
     # the nightly metrics (drift, latency) and /dev read; the server's names the release
     # and the kinds of input it used.
@@ -398,7 +417,7 @@ class WatchChunk(Base):
     samples: Mapped[int] = mapped_column()
     wrist: Mapped[str] = mapped_column(String(20))
     # The watch's own count of worn minutes in the chunk. The server's scoring takes it as
-    # the worn flag (app/scoring/inputs.py), as the watch has no temperature sensor;
+    # the worn flag (the inference engine reads it from the chunk's name), as the watch has no temperature sensor;
     # wrist_hours judges wear from long still stretches instead.
     worn_minutes: Mapped[int] = mapped_column()
     format: Mapped[str] = mapped_column(String(20))
@@ -483,8 +502,8 @@ class ModelVersion(Base):
 
     __tablename__ = "model_versions"
     # The phones' .tflite models only. The server's own scoring model isn't here: the
-    # score-hours job loads the version the MLModel registry's active.json names
-    # (app/scoring/bundle.py), so it is released and rolled back there.
+    # inference engine serves the version the MLModel registry's active.json names
+    # (app/scoring/release.py reads which), so it is released and rolled back there.
     __table_args__ = (UniqueConstraint("family", "version"),)
 
     # Like "parkinsons-risk-demo-v2". Predictions and model statuses use the same id.

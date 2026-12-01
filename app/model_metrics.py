@@ -170,7 +170,9 @@ def phone_predictions(db: Session, start: datetime, end: datetime) -> dict[str, 
     when = func.coalesce(Prediction.hour_start, Prediction.made_at, Prediction.received_at)
     by_model = defaultdict(list)
     for p in newest_per_hour(db.scalars(
-        select(Prediction).where(Prediction.source.in_(("phone", "server")), when >= start, when < end)
+        # Final scores only: a provisional one is an hour so far (Prediction.final)
+        select(Prediction).where(Prediction.source.in_(("phone", "server")), Prediction.final.is_(True),
+                                 when >= start, when < end)
     ).all()):
         by_model[p.model_id].append(p)
     return by_model

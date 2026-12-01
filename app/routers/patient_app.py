@@ -1,5 +1,6 @@
 import base64
 import binascii
+import logging
 import math
 from datetime import UTC, datetime, timedelta
 
@@ -10,6 +11,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.auth import STAFF_ROLES, current_enrollment, firebase_user
+from app.chunk_copies import chunk_copies
 from app.config import settings
 from app.db import get_db
 from app.medicines import prescribed_medicines
@@ -46,6 +48,7 @@ from app.patient_data import (
     request_view,
     stored_client_ids,
 )
+from app.scoring.engine_scores import reopen_hours
 from app.schemas import (
     CarePlanResponse,
     DosesSaved,
@@ -80,6 +83,8 @@ from app.schemas import (
 from app.watch import BadChunk, decode_chunk, sha256_hex
 from app.security import hash_secret, normalize_code
 from app.wrist_hours import update_hours_near, wrist_hour_view
+
+logger = logging.getLogger("mednova.watch")
 
 router = APIRouter(prefix="/v1", tags=["Patient app"])
 
@@ -837,6 +842,17 @@ def upload_watch_chunk(
 
     saved = earlier()
     if saved is None:
+        # The engine's copy first (app/chunk_copies.py): if it fails, nothing is stored and the
+        # phone sends the chunk again later, so a chunk is never in the database without its copy.
+        copies = chunk_copies()
+        if copies is not None:
+            try:
+                copies.put(enrollment.patient_id, data, body.worn_minutes)
+            except Exception:
+                logger.exception("couldn't copy a watch chunk for the engine")
+                raise HTTPException(
+                    status.HTTP_503_SERVICE_UNAVAILABLE, "The chunk couldn't be stored. Send it again later."
+                ) from None
         saved = WatchChunk(
             patient_id=enrollment.patient_id,
             client_id=body.client_id,
@@ -868,6 +884,8 @@ def upload_watch_chunk(
             # Work out again the hours this chunk adds to, with it
             end_ms = chunk["start_ms"] + chunk["samples"] * 1000 / chunk["rate_hz"]
             update_hours_near(db, enrollment.patient_id, chunk["start_ms"], end_ms)
+            # Hours the engine already scored without this chunk are scored again at the next slot
+            reopen_hours(db, enrollment.patient_id, chunk["start_ms"], end_ms)
             db.commit()
 
     return WatchChunkSaved(id=saved.id, client_id=saved.client_id)

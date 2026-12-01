@@ -19,6 +19,7 @@ from app.models import Enrollment, Patient, as_utc, utc_now
 from app.patient_data import DEFAULT_WATCH_SETTINGS
 from app.push import notify, notify_token
 from app.retention import end_now
+from app.scoring.pace import LIVE_PACE, pace_of
 from app.schemas import (
     CreatePatientRequest,
     CreatePatientResponse,
@@ -44,11 +45,15 @@ NOT_FOUND = {404: {"description": "No patient with this ID"}}
 
 
 class CarePlan(BaseModel):
-    """The watch wrist and the alert thresholds (Careportal's CarePlan)."""
+    """The watch wrist and the alert thresholds (Careportal's CarePlan), and how often the hours are scored."""
 
     watch_wrist: Literal["left", "right"] | None
     alert_thresholds: AlertThresholds
     uses_clinic_defaults: bool
+    # Minutes between scorings of the hour so far (app/scoring/pace.py), and whether Live mode
+    # (PUT /v1/staff/patients/{id}/live) has it at a minute, with the watch sending a chunk a minute.
+    scoring_pace_minutes: int = 60
+    live: bool = False
     updated_at: datetime | None
     updated_by: str | None
 
@@ -56,6 +61,10 @@ class CarePlan(BaseModel):
 class CarePlanUpdate(BaseModel):
     watch_wrist: Literal["left", "right"]
     alert_thresholds: AlertThresholds
+
+
+class LiveMode(BaseModel):
+    on: bool
 
 
 class EndMonitoring(BaseModel):
@@ -313,6 +322,8 @@ def care_plan_of(db: Session, enrollment: Enrollment) -> CarePlan:
         watch_wrist=wrist if wrist in ("left", "right") else None,
         alert_thresholds=thresholds,
         uses_clinic_defaults=defaults,
+        scoring_pace_minutes=pace_of(enrollment.patient),
+        live=enrollment.scoring_pace_minutes == LIVE_PACE,
         updated_at=enrollment.care_plan_updated_at,
         updated_by=enrollment.care_plan_updated_by,
     )
@@ -339,6 +350,31 @@ def replace_care_plan(
     record(db, staff, "care_plan.replaced", patient_id=patient_id)
     db.commit()
     if old_wrist != body.watch_wrist:
+        notify(db, patient_id, "care_plan_changed")
+    return care_plan_of(db, enrollment)
+
+
+@router.put(
+    "/patients/{patient_id}/live",
+    response_model=CarePlan,
+    responses={**STAFF_ERRORS, **NOT_FOUND, 409: {"description": "Not a Parkinson's patient: no watch"}},
+)
+def set_live_mode(patient_id: UUID, body: LiveMode, staff: dict = Depends(current_staff), db: Session = Depends(get_db)):
+    """Live mode, for showing the watch streaming: on, the watch sends a chunk every minute and the
+    hour so far is scored every minute; off, back to the defaults (10-minute chunks, SCORING_PACE_MINUTES).
+    The phone hears of it as a care plan change and takes the new chunk length."""
+    patient = find_patient(db, patient_id)
+    enrollment = patient.enrollment
+    if enrollment is None or "parkinsons" not in (patient.conditions or []):
+        raise HTTPException(status.HTTP_409_CONFLICT, "Live mode is for Parkinson's patients, who wear the watch.")
+    watch = {**DEFAULT_WATCH_SETTINGS, **(enrollment.watch_settings or {})}
+    chunk_minutes = LIVE_PACE if body.on else DEFAULT_WATCH_SETTINGS["chunk_minutes"]
+    changed = watch["chunk_minutes"] != chunk_minutes
+    enrollment.watch_settings = {**watch, "chunk_minutes": chunk_minutes}
+    enrollment.scoring_pace_minutes = LIVE_PACE if body.on else None
+    record(db, staff, "care_plan.replaced", patient_id=patient_id, detail=f"live mode {'on' if body.on else 'off'}")
+    db.commit()
+    if changed:
         notify(db, patient_id, "care_plan_changed")
     return care_plan_of(db, enrollment)
 

@@ -8,20 +8,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /srv
 
-COPY requirements.txt requirements-scoring.txt ./
-# PyTorch's CPU build first: the default Linux build pulls in GBs of CUDA, and scoring runs on CPU.
-RUN pip install --no-cache-dir torch==2.12.1 --index-url https://download.pytorch.org/whl/cpu \
-    && pip install --no-cache-dir -r requirements.txt -r requirements-scoring.txt
-
-# The MLModel repo at the ref it was built with: scoring runs its pipelines' own code
-# (app/scoring/pipelines.py). The repo is public, so no credential is needed.
-ARG MLMODEL_REF=main
-RUN python -c "import io, sys, tarfile, urllib.request; \
-url = 'https://github.com/MLOps-Northeastern-University/MLModel/archive/' + sys.argv[1] + '.tar.gz'; \
-tarfile.open(fileobj=io.BytesIO(urllib.request.urlopen(url).read())).extractall('/opt', filter='data')" "${MLMODEL_REF}" \
-    && mv /opt/MLModel-* /opt/mlmodel
-ENV MLMODEL_DIR=/opt/mlmodel \
-    SCORING_CACHE_DIR=/tmp/scoring-cache
+# No model here: the inference engine (MLModel's own service) loads and runs it, and the API asks it
+# (app/engine.py). So no PyTorch, pandas or scikit-learn either.
+COPY requirements.txt ./
+RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
 COPY packs ./packs

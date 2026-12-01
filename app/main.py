@@ -4,7 +4,17 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
-from app.routers import admin, assistant, patient_app, staff_appointments, staff_care, staff_live, staff_portal, visits
+from app.routers import (
+    admin,
+    assistant,
+    internal,
+    patient_app,
+    staff_appointments,
+    staff_care,
+    staff_live,
+    staff_portal,
+    visits,
+)
 
 log = logging.getLogger("uvicorn.error")
 
@@ -31,6 +41,7 @@ app.include_router(staff_care.router)
 app.include_router(visits.router)
 app.include_router(assistant.router)
 app.include_router(admin.router)
+app.include_router(internal.router)
 
 if settings.dev_auth:
     log.warning("DEV_AUTH is on: tokens starting with 'dev-' sign in without Firebase. Laptop only.")
