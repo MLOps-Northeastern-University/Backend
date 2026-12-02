@@ -12,6 +12,7 @@ against this API without changes:
     GET  /v1/staff/patients/{id}/monitoring/summary
     GET  /v1/staff/patients/{id}/monitoring/days/{day}
     GET  /v1/staff/patients/{id}/monitoring/trend
+    GET  /v1/staff/patients/{id}/monitoring/raw       the newest raw wrist samples: 25 points a second up to an hour, averaged stretches up to a week
 
 What the patient says in the conversation is their messages from the app
 (POST /v1/me/messages) and their call back requests. Appointment requests are
@@ -28,6 +29,9 @@ from typing import Literal
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
+import math
+
+import numpy as np
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, select
@@ -38,6 +42,7 @@ from app.auth import current_staff
 from app.db import get_db
 from app.model_metrics import OFF_CUTOFF, newest_per_hour, off_risk
 from app.push import notify
+from app.watch import BadChunk, read_chunk
 from app.models import (
     DoseEvent as DoseRow,
     Message as MessageRow,
@@ -201,6 +206,30 @@ class MonitoringTrend(BaseModel):
     timezone: str
     off_hours_baseline: float | None
     days: list[TrendDay]
+
+
+class RawChunk(BaseModel):
+    client_id: str
+    start: datetime
+    end: datetime
+    samples: int
+    rate_hz: int
+    worn_minutes: int
+    received_at: datetime
+
+
+class RawMovement(BaseModel):
+    wrist: str | None
+    units: str = "g"
+    # Points a second in x, y and z: 25 up to an hour, fewer for longer windows (below 1 for a week)
+    rate_hz: float
+    # Milliseconds each point covers; the point is the average of the samples in it
+    interval_ms: int
+    start_ms: int
+    x: list[float | None]
+    y: list[float | None]
+    z: list[float | None]
+    chunks: list[RawChunk]
 
 
 class DoseResponsePoint(BaseModel):
@@ -758,6 +787,88 @@ def response_points(db: Session, patient_id: UUID, name: str, start: datetime, e
         if values
     ]
     return points, counted
+
+
+RAW_RATE_HZ = 25
+# The most points one answer holds per axis: an hour at 25 a second. Longer windows average
+# longer stretches, so a week's answer is about the size of an hour's.
+RAW_MAX_POINTS = 3600 * RAW_RATE_HZ
+RAW_MAX_MINUTES = 7 * 24 * 60
+
+
+def raw_interval_ms(minutes: int) -> int:
+    """Milliseconds a point covers: 40 (25 a second) up to an hour, then longer, in whole
+    multiples of 40, so the window holds about RAW_MAX_POINTS points (a little more, as
+    a chunk that ended in it can start before it)."""
+    base = 1000 // RAW_RATE_HZ
+    return base * max(1, math.ceil(minutes * 60_000 / RAW_MAX_POINTS / base))
+
+
+@router.get("/patients/{patient_id}/monitoring/raw", response_model=RawMovement, responses=STAFF_ERRORS)
+def monitoring_raw(
+    patient_id: UUID,
+    minutes: int = Query(default=30, ge=1, le=RAW_MAX_MINUTES),
+    staff: dict = Depends(current_staff),
+    db: Session = Depends(get_db),
+):
+    """The raw wrist samples of the chunks that ended in the last `minutes` minutes (up to a
+    week), in g, joined in time order. Each point is the average of the samples in its
+    `interval_ms`: 40 ms (25 a second) up to an hour, longer after that, so the answer stays
+    the size of an hour's. A stretch with no chunk is null."""
+    patient = get_patient(db, patient_id)
+    since = utc_now() - timedelta(minutes=minutes)
+    interval = raw_interval_ms(minutes)
+    rows = db.scalars(
+        select(WatchChunk)
+        .where(WatchChunk.patient_id == patient.id, WatchChunk.end >= since)
+        .order_by(WatchChunk.start_ms, WatchChunk.end)
+    ).all()
+
+    # (sample times in ms, x, y, z in g) for each chunk that can be read
+    pieces = []
+    used = []
+    for row in rows:
+        try:
+            header, xyz = read_chunk(row.data)
+        except BadChunk:
+            continue
+        times = header["start_ms"] + np.arange(header["samples"]) * 1000 / header["rate_hz"]
+        pieces.append((times, xyz.astype(float) / header["counts_per_g"]))
+        used.append(row)
+    if not pieces:
+        return RawMovement(
+            wrist=None, rate_hz=1000 / interval, interval_ms=interval, start_ms=0, x=[], y=[], z=[], chunks=[]
+        )
+
+    # Points on a grid of `interval` from the first chunk's start: each is the mean of its samples
+    start_ms = int(min(t[0] for t, _ in pieces) // interval * interval)
+    size = int((max(t[-1] for t, _ in pieces) - start_ms) // interval) + 1
+    sums = np.zeros((size, 3))
+    counts = np.zeros(size)
+    for times, g in pieces:
+        slot = ((times - start_ms) // interval).astype(int)
+        np.add.at(sums, slot, g)
+        np.add.at(counts, slot, 1)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        grid = sums / counts[:, None]
+    values = np.where(counts[:, None] == 0, None, np.round(grid, 5)).tolist()
+
+    return RawMovement(
+        wrist=used[-1].wrist,
+        rate_hz=1000 / interval,
+        interval_ms=interval,
+        start_ms=start_ms,
+        x=[v[0] for v in values],
+        y=[v[1] for v in values],
+        z=[v[2] for v in values],
+        chunks=[
+            RawChunk(
+                client_id=r.client_id, start=as_utc(r.start), end=as_utc(r.end), samples=r.samples,
+                rate_hz=r.rate_hz, worn_minutes=r.worn_minutes, received_at=as_utc(r.received_at),
+            )
+            for r in used
+        ],
+    )
 
 
 @router.get("/patients/{patient_id}/monitoring/dose-response", response_model=DoseResponse, responses=STAFF_ERRORS)

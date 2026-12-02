@@ -208,7 +208,7 @@ def test_monitoring_shows_what_the_phone_sent(client):
 
 def test_unknown_patient_is_404(client):
     missing = "00000000-0000-0000-0000-000000000000"
-    for path in ("messages", "monitoring/summary", "monitoring/trend", "monitoring/days/2026-11-09"):
+    for path in ("messages", "monitoring/summary", "monitoring/trend", "monitoring/days/2026-11-09", "monitoring/raw"):
         assert client.get(f"/v1/staff/patients/{missing}/{path}", headers=STAFF).status_code == 404
 
 
@@ -297,3 +297,105 @@ def enrolled_patient_two(client) -> str:
     phone = {"Authorization": "Bearer dev-phone-2"}
     assert client.post("/v1/enroll", json={"code": created["one_time_code"]}, headers=phone).status_code == 200
     return created["patient_id"]
+
+
+# ---------- Raw movement ----------
+
+
+def upload_chunk(patient_id, start, rate, samples, wrist="left", fill=0):
+    """Store a chunk ending at start + samples / rate, the way the phone's upload does, directly in the table."""
+    import uuid
+
+    from app.db import SessionLocal
+    from app.models import WatchChunk
+    from app.watch import encode_chunk
+
+    start_ms = int(start.timestamp() * 1000)
+    data = encode_chunk(start_ms, rate, 1000, [[fill, 0, 1000]] * samples)
+    with SessionLocal() as db:
+        db.add(WatchChunk(
+            patient_id=uuid.UUID(patient_id), client_id=f"watch:{start_ms}:{rate}:{samples}",
+            start=start, end=start + timedelta(seconds=samples / rate), start_ms=start_ms, rate_hz=rate,
+            units="g", counts_per_g=1000, samples=samples, wrist=wrist, worn_minutes=1, format="cla1+gzip",
+            sha256="0" * 64, data=data,
+        ))
+        db.commit()
+
+
+def raw(client, patient_id, **params):
+    return client.get(f"/v1/staff/patients/{patient_id}/monitoring/raw", params=params, headers=STAFF)
+
+
+def test_raw_movement_is_empty_when_no_chunk_is_recent(client):
+    patient_id = enrolled_patient(client)
+    upload_chunk(patient_id, datetime.now(UTC) - timedelta(hours=2), 50, 100)
+
+    body = raw(client, patient_id).json()
+
+    assert body == {"wrist": None, "units": "g", "rate_hz": 25, "interval_ms": 40, "start_ms": 0, "x": [], "y": [], "z": [], "chunks": []}
+
+
+def test_raw_movement_averages_to_25_hz_in_g_and_fills_gaps_with_null(client):
+    patient_id = enrolled_patient(client)
+    now = datetime.now(UTC).replace(microsecond=0)
+    first = now - timedelta(minutes=10)
+    # 50 Hz, 2 s: 50 points of 40 ms. The second starts 3 s after the first ends: 75 null slots between.
+    upload_chunk(patient_id, first, 50, 100, wrist="left", fill=500)
+    upload_chunk(patient_id, first + timedelta(seconds=5), 100, 200, wrist="right", fill=-250)
+
+    response = raw(client, patient_id)
+    body = response.json()
+
+    assert response.status_code == 200
+    assert body["wrist"] == "right"  # the newest chunk's
+    assert body["units"] == "g" and body["rate_hz"] == 25 and body["interval_ms"] == 40
+    assert body["start_ms"] == int(first.timestamp() * 1000)
+    assert body["x"][:50] == [0.5] * 50
+    assert body["x"][50:125] == [None] * 75
+    assert body["x"][125:175] == [-0.25] * 50
+    assert len(body["x"]) == len(body["y"]) == len(body["z"]) == 175
+    assert body["z"][0] == 1.0 and body["y"][0] == 0.0
+    assert [c["rate_hz"] for c in body["chunks"]] == [50, 100]  # newest last
+    assert set(body["chunks"][0]) == {"client_id", "start", "end", "samples", "rate_hz", "worn_minutes", "received_at"}
+    assert body["chunks"][0]["samples"] == 100
+
+
+def test_raw_movement_only_takes_chunks_that_ended_in_the_window(client):
+    patient_id = enrolled_patient(client)
+    now = datetime.now(UTC)
+    upload_chunk(patient_id, now - timedelta(minutes=20), 25, 25)
+    upload_chunk(patient_id, now - timedelta(minutes=2), 25, 25)
+
+    assert len(raw(client, patient_id).json()["chunks"]) == 2
+    assert len(raw(client, patient_id, minutes=5).json()["chunks"]) == 1
+
+
+def test_raw_movement_over_a_week_averages_longer_stretches(client):
+    patient_id = enrolled_patient(client)
+    now = datetime.now(UTC).replace(microsecond=0)
+    upload_chunk(patient_id, now - timedelta(days=3), 25, 3000, fill=500)  # 2 minutes
+    upload_chunk(patient_id, now - timedelta(days=8), 25, 25)  # older than a week
+
+    body = raw(client, patient_id, minutes=7 * 24 * 60).json()
+
+    # A week in at most an hour's worth of points (90,000): 6.72 s each
+    assert body["interval_ms"] == 6720 and body["rate_hz"] == 1000 / 6720
+    assert len(body["chunks"]) == 1
+    assert 18 <= len(body["x"]) <= 19
+    assert {v for v in body["x"] if v is not None} == {0.5}
+
+
+@pytest.mark.parametrize("minutes", ["0", "10081", "-1", "abc"])
+def test_raw_movement_minutes_must_be_1_to_a_week(client, minutes):
+    patient_id = enrolled_patient(client)
+
+    assert raw(client, patient_id, minutes=minutes).status_code == 422
+
+
+def test_raw_movement_is_for_staff_only(client):
+    patient_id = enrolled_patient(client)
+    url = f"/v1/staff/patients/{patient_id}/monitoring/raw"
+
+    assert client.get(url).status_code == 401
+    assert client.get(url, headers=PHONE).status_code in (401, 403)
+    assert client.get(url, headers=NURSE).status_code == 200
