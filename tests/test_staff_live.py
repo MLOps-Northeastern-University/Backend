@@ -332,14 +332,14 @@ def test_raw_movement_is_empty_when_no_chunk_is_recent(client):
 
     body = raw(client, patient_id).json()
 
-    assert body == {"wrist": None, "units": "g", "rate_hz": 25, "start_ms": 0, "x": [], "y": [], "z": [], "chunks": []}
+    assert body == {"wrist": None, "units": "g", "rate_hz": 25, "interval_ms": 40, "start_ms": 0, "x": [], "y": [], "z": [], "chunks": []}
 
 
-def test_raw_movement_thins_to_25_hz_in_g_and_fills_gaps_with_null(client):
+def test_raw_movement_averages_to_25_hz_in_g_and_fills_gaps_with_null(client):
     patient_id = enrolled_patient(client)
     now = datetime.now(UTC).replace(microsecond=0)
     first = now - timedelta(minutes=10)
-    # 50 Hz, 2 s: thinned to 50 samples. The second starts 3 s after the first ends: 75 null slots between.
+    # 50 Hz, 2 s: 50 points of 40 ms. The second starts 3 s after the first ends: 75 null slots between.
     upload_chunk(patient_id, first, 50, 100, wrist="left", fill=500)
     upload_chunk(patient_id, first + timedelta(seconds=5), 100, 200, wrist="right", fill=-250)
 
@@ -348,7 +348,7 @@ def test_raw_movement_thins_to_25_hz_in_g_and_fills_gaps_with_null(client):
 
     assert response.status_code == 200
     assert body["wrist"] == "right"  # the newest chunk's
-    assert body["units"] == "g" and body["rate_hz"] == 25
+    assert body["units"] == "g" and body["rate_hz"] == 25 and body["interval_ms"] == 40
     assert body["start_ms"] == int(first.timestamp() * 1000)
     assert body["x"][:50] == [0.5] * 50
     assert body["x"][50:125] == [None] * 75
@@ -370,8 +370,23 @@ def test_raw_movement_only_takes_chunks_that_ended_in_the_window(client):
     assert len(raw(client, patient_id, minutes=5).json()["chunks"]) == 1
 
 
-@pytest.mark.parametrize("minutes", ["0", "61", "-1", "abc"])
-def test_raw_movement_minutes_must_be_1_to_60(client, minutes):
+def test_raw_movement_over_a_week_averages_longer_stretches(client):
+    patient_id = enrolled_patient(client)
+    now = datetime.now(UTC).replace(microsecond=0)
+    upload_chunk(patient_id, now - timedelta(days=3), 25, 3000, fill=500)  # 2 minutes
+    upload_chunk(patient_id, now - timedelta(days=8), 25, 25)  # older than a week
+
+    body = raw(client, patient_id, minutes=7 * 24 * 60).json()
+
+    # A week in at most an hour's worth of points (90,000): 6.72 s each
+    assert body["interval_ms"] == 6720 and body["rate_hz"] == 1000 / 6720
+    assert len(body["chunks"]) == 1
+    assert 18 <= len(body["x"]) <= 19
+    assert {v for v in body["x"] if v is not None} == {0.5}
+
+
+@pytest.mark.parametrize("minutes", ["0", "10081", "-1", "abc"])
+def test_raw_movement_minutes_must_be_1_to_a_week(client, minutes):
     patient_id = enrolled_patient(client)
 
     assert raw(client, patient_id, minutes=minutes).status_code == 422

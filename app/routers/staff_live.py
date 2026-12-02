@@ -12,7 +12,7 @@ against this API without changes:
     GET  /v1/staff/patients/{id}/monitoring/summary
     GET  /v1/staff/patients/{id}/monitoring/days/{day}
     GET  /v1/staff/patients/{id}/monitoring/trend
-    GET  /v1/staff/patients/{id}/monitoring/raw       the newest raw wrist samples, thinned to 25 Hz
+    GET  /v1/staff/patients/{id}/monitoring/raw       the newest raw wrist samples: 25 points a second up to an hour, averaged stretches up to a week
 
 What the patient says in the conversation is their messages from the app
 (POST /v1/me/messages) and their call back requests. Appointment requests are
@@ -28,6 +28,8 @@ from datetime import UTC, date, datetime, time, timedelta
 from typing import Literal
 from uuid import UUID
 from zoneinfo import ZoneInfo
+
+import math
 
 import numpy as np
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -219,7 +221,10 @@ class RawChunk(BaseModel):
 class RawMovement(BaseModel):
     wrist: str | None
     units: str = "g"
-    rate_hz: int
+    # Points a second in x, y and z: 25 up to an hour, fewer for longer windows (below 1 for a week)
+    rate_hz: float
+    # Milliseconds each point covers; the point is the average of the samples in it
+    interval_ms: int
     start_ms: int
     x: list[float | None]
     y: list[float | None]
@@ -785,26 +790,41 @@ def response_points(db: Session, patient_id: UUID, name: str, start: datetime, e
 
 
 RAW_RATE_HZ = 25
+# The most points one answer holds per axis: an hour at 25 a second. Longer windows average
+# longer stretches, so a week's answer is about the size of an hour's.
+RAW_MAX_POINTS = 3600 * RAW_RATE_HZ
+RAW_MAX_MINUTES = 7 * 24 * 60
+
+
+def raw_interval_ms(minutes: int) -> int:
+    """Milliseconds a point covers: 40 (25 a second) up to an hour, then longer, in whole
+    multiples of 40, so the window holds about RAW_MAX_POINTS points (a little more, as
+    a chunk that ended in it can start before it)."""
+    base = 1000 // RAW_RATE_HZ
+    return base * max(1, math.ceil(minutes * 60_000 / RAW_MAX_POINTS / base))
 
 
 @router.get("/patients/{patient_id}/monitoring/raw", response_model=RawMovement, responses=STAFF_ERRORS)
 def monitoring_raw(
     patient_id: UUID,
-    minutes: int = Query(default=30, ge=1, le=60),
+    minutes: int = Query(default=30, ge=1, le=RAW_MAX_MINUTES),
     staff: dict = Depends(current_staff),
     db: Session = Depends(get_db),
 ):
-    """The raw wrist samples of the chunks that ended in the last `minutes` minutes, in g and
-    thinned to at most 25 a second, joined in time order. A gap between chunks is null."""
+    """The raw wrist samples of the chunks that ended in the last `minutes` minutes (up to a
+    week), in g, joined in time order. Each point is the average of the samples in its
+    `interval_ms`: 40 ms (25 a second) up to an hour, longer after that, so the answer stays
+    the size of an hour's. A stretch with no chunk is null."""
     patient = get_patient(db, patient_id)
     since = utc_now() - timedelta(minutes=minutes)
+    interval = raw_interval_ms(minutes)
     rows = db.scalars(
         select(WatchChunk)
         .where(WatchChunk.patient_id == patient.id, WatchChunk.end >= since)
         .order_by(WatchChunk.start_ms, WatchChunk.end)
     ).all()
 
-    # (first grid slot, x, y, z in g) for each chunk that can be read
+    # (sample times in ms, x, y, z in g) for each chunk that can be read
     pieces = []
     used = []
     for row in rows:
@@ -812,25 +832,31 @@ def monitoring_raw(
             header, xyz = read_chunk(row.data)
         except BadChunk:
             continue
-        step = max(1, header["rate_hz"] // RAW_RATE_HZ)
-        kept = xyz[::step].astype(float) / header["counts_per_g"]
-        # Each kept sample sits on the 25 Hz grid at its own time; under 25 Hz it is the nearest slot
-        times = header["start_ms"] + np.arange(0, header["samples"], step) * 1000 / header["rate_hz"]
-        pieces.append((times, kept))
+        times = header["start_ms"] + np.arange(header["samples"]) * 1000 / header["rate_hz"]
+        pieces.append((times, xyz.astype(float) / header["counts_per_g"]))
         used.append(row)
     if not pieces:
-        return RawMovement(wrist=None, rate_hz=RAW_RATE_HZ, start_ms=0, x=[], y=[], z=[], chunks=[])
+        return RawMovement(
+            wrist=None, rate_hz=1000 / interval, interval_ms=interval, start_ms=0, x=[], y=[], z=[], chunks=[]
+        )
 
-    start_ms = int(min(t[0] for t, _ in pieces))
-    slots = [np.rint((t - start_ms) * RAW_RATE_HZ / 1000).astype(int) for t, _ in pieces]
-    grid = np.full((int(max(s[-1] for s in slots)) + 1, 3), np.nan)
-    for slot, (_, kept) in zip(slots, pieces):
-        grid[slot] = kept  # later chunks win where two overlap
-    values = np.where(np.isnan(grid), None, np.round(grid, 5)).tolist()
+    # Points on a grid of `interval` from the first chunk's start: each is the mean of its samples
+    start_ms = int(min(t[0] for t, _ in pieces) // interval * interval)
+    size = int((max(t[-1] for t, _ in pieces) - start_ms) // interval) + 1
+    sums = np.zeros((size, 3))
+    counts = np.zeros(size)
+    for times, g in pieces:
+        slot = ((times - start_ms) // interval).astype(int)
+        np.add.at(sums, slot, g)
+        np.add.at(counts, slot, 1)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        grid = sums / counts[:, None]
+    values = np.where(counts[:, None] == 0, None, np.round(grid, 5)).tolist()
 
     return RawMovement(
         wrist=used[-1].wrist,
-        rate_hz=RAW_RATE_HZ,
+        rate_hz=1000 / interval,
+        interval_ms=interval,
         start_ms=start_ms,
         x=[v[0] for v in values],
         y=[v[1] for v in values],
