@@ -18,11 +18,14 @@ What the patient says in the conversation is their messages from the app
 (POST /v1/me/messages) and their call back requests. Appointment requests are
 the Appointments tab's (app/routers/staff_appointments.py), not the thread's.
 
-The portal draws tremor on the MDS-UPDRS 0 to 4 scale in 10-minute intervals,
-but today's model scores one OFF risk (0 to 1) per hour. Until a tremor model
-exists, an hour's symptom interval is its OFF risk times 4, so the portal's
-OFF line (off_threshold) sits at the model's own cut-off (OFF_CUTOFF), and
-dyskinesia is 0. Numbers with no source yet (dyskinesia hours) are null.
+Each hour and each worn 10-s window comes with what the model says, each on its own scale:
+p_off and p_dyskinetic (the chance of the waking state, times the chance of being awake),
+p_asleep, and tremor_score (the expected diary tremor: 0 none, 1 slight, 2 severe). The OFF line
+is off_cutoff on p_off. A value the model doesn't give (a phone model, an older engine) is null.
+
+Older portals read tremor (and tremor_low, tremor_high) and off_threshold: the OFF risk times 4
+on the 0 to 4 scale. They stay, unchanged, until every portal reads the fields above.
+Numbers with no source yet (dyskinesia hours) are null.
 """
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Literal
@@ -40,7 +43,7 @@ from sqlalchemy.orm import Session
 from app.audit import record
 from app.auth import current_staff
 from app.db import get_db
-from app.model_metrics import OFF_CUTOFF, newest_per_hour, off_risk
+from app.model_metrics import OFF_CUTOFF, answer_score, newest_per_hour, number, off_risk
 from app.push import notify
 from app.watch import BadChunk, read_chunk
 from app.models import (
@@ -151,10 +154,16 @@ class MonitoringSummary(BaseModel):
 
 class SymptomInterval(BaseModel):
     start: datetime
+    # Older portals: the OFF risk times 4 (0 to 4). Read p_off and tremor_score instead.
     tremor: float
     tremor_low: float
     tremor_high: float
+    # P(dyskinetic and awake), 0 when the model doesn't give it (older portals read this too).
     dyskinesia: float
+    p_off: float | None = None              # P(OFF and awake)
+    p_dyskinetic: float | None = None       # P(dyskinetic and awake)
+    p_asleep: float | None = None
+    tremor_score: float | None = None       # the expected diary tremor, 0 to 2
     # The server's score of the hour so far (Prediction.final false): the hour hasn't ended, or a
     # late chunk is being scored in. It's replaced as the hour goes on, so the portal shows it as
     # "so far". The phone's scores and final ones are false.
@@ -170,6 +179,11 @@ class DoseEvent(BaseModel):
 class CheckIn(BaseModel):
     requested_at: datetime
     answered_at: datetime | None
+    # What the patient answered, as the pack scores it: kinesia -3 (severe akinesia) to 3 (severe
+    # dyskinesia), tremor 0 to 2, and whether they said they were asleep. Null when not answered.
+    kinesia: int | None = None
+    tremor: int | None = None
+    asleep: bool | None = None
 
 
 class WindowScores(BaseModel):
@@ -180,14 +194,20 @@ class WindowScores(BaseModel):
     start: datetime
     window_seconds: int
     offsets: list[float]
-    tremor: list[float]
+    tremor: list[float]                     # older portals: P(OFF and awake) times 4
+    # Each window's, as the hours': null for a window whose model doesn't give it.
+    p_off: list[float | None] | None = None
+    p_dyskinetic: list[float | None] | None = None
+    p_asleep: list[float | None] | None = None
+    tremor_score: list[float | None] | None = None
 
 
 class MonitoringDay(BaseModel):
     day: date
     timezone: str
     interval_minutes: int
-    off_threshold: float
+    off_threshold: float                    # older portals: on the tremor field's 0 to 4 scale
+    off_cutoff: float = OFF_CUTOFF          # the OFF line on p_off (0 to 1)
     symptoms: list[SymptomInterval]
     doses: list[DoseEvent]
     check_ins: list[CheckIn]
@@ -384,21 +404,63 @@ def tremor_level(risk: float) -> float:
 
 
 def window_scores(scores: list[tuple[datetime, float, Prediction]], start: datetime) -> WindowScores | None:
-    """Every worn window of the hours the server scored with a window model, as seconds from start
-    and the window's P(OFF and awake) on the tremor scale."""
+    """Every worn window of the hours the server scored with a window model, as seconds from start:
+    P(OFF and awake), P(dyskinetic and awake), P(asleep) and the expected tremor, as the model gives
+    them (null where it doesn't), and the older portals' tremor (P(OFF and awake) times 4)."""
     offsets, tremor = [], []
+    p_off_all, p_dys_all, p_asleep_all, tremor_all = [], [], [], []
     for hour, _, p in scores:
         windows = p.output.get("windows") if p.source == "server" and isinstance(p.output, dict) else None
         if not windows or not windows.get("p_off"):
             continue
         base = (hour - start).total_seconds()
-        asleep = windows.get("p_asleep") or [0.0] * len(windows["p_off"])
-        for t, p_off, p_asleep in zip(windows["t"], windows["p_off"], asleep):
+        n = len(windows["p_off"])
+        asleep = windows.get("p_asleep") or [0.0] * n
+        dys = windows.get("p_dyskinetic") or [None] * n
+        trem = windows.get("tremor") or [None] * n
+        for t, p_off, p_asleep, p_dys, tr in zip(windows["t"], windows["p_off"], asleep, dys, trem):
+            awake = 1 - p_asleep
             offsets.append(round(base + t, 1))
-            tremor.append(tremor_level(p_off * (1 - p_asleep)))
+            tremor.append(tremor_level(p_off * awake))
+            p_off_all.append(round(p_off * awake, 4))
+            p_dys_all.append(None if p_dys is None else round(p_dys * awake, 4))
+            p_asleep_all.append(round(p_asleep, 4))
+            tremor_all.append(None if tr is None else round(tr, 4))
     if not offsets:
         return None
-    return WindowScores(start=start, window_seconds=WINDOW_SECONDS, offsets=offsets, tremor=tremor)
+    return WindowScores(start=start, window_seconds=WINDOW_SECONDS, offsets=offsets, tremor=tremor,
+                        p_off=p_off_all, p_dyskinetic=p_dys_all, p_asleep=p_asleep_all, tremor_score=tremor_all)
+
+
+def hour_scores(risk: float, p: Prediction) -> dict:
+    """An hour's model outputs for its SymptomInterval, each on its own scale; null where the model
+    gives none (the phone's model gives only the OFF risk)."""
+    out = p.output if p.source == "server" and isinstance(p.output, dict) else {}
+    asleep = number(out.get("p_asleep"))
+    awake = 1 - (asleep or 0.0)
+    dys = number(out.get("p_dyskinetic"))
+    tremor = number(out.get("tremor_score"))
+    return {"p_off": round(risk, 4), "p_asleep": None if asleep is None else round(asleep, 4),
+            "p_dyskinetic": None if dys is None else round(dys * awake, 4),
+            "tremor_score": None if tremor is None else round(tremor, 4)}
+
+
+def first_response_after(db: Session, patient_id: UUID, moment: datetime) -> QuestionnaireResponse | None:
+    """The first check-in the patient answered at or after a moment (the answer to a request)."""
+    return db.scalars(
+        select(QuestionnaireResponse).where(
+            QuestionnaireResponse.patient_id == patient_id, QuestionnaireResponse.answered_at >= moment,
+        ).order_by(QuestionnaireResponse.answered_at).limit(1)
+    ).first()
+
+
+def check_in_answers(response: QuestionnaireResponse | None) -> dict:
+    """What the patient answered, as the pack scores it (CheckIn's kinesia, tremor and asleep)."""
+    if response is None:
+        return {}
+    answers = response.answers or {}
+    asleep = answers.get("kinesia") == "Asleep" if "kinesia" in answers else None
+    return {"kinesia": answer_score(response, "kinesia"), "tremor": answer_score(response, "tremor"), "asleep": asleep}
 
 
 def off_hours_by_day(hours: list[tuple[datetime, float]], tz: ZoneInfo) -> dict[date, float]:
@@ -660,8 +722,10 @@ def monitoring_day(patient_id: UUID, day: date, staff: dict = Depends(current_st
     scores = newest_scores(db, patient.id, start, end)
     for hour, risk, p in scores:
         tremor = tremor_level(risk)
+        values = hour_scores(risk, p)
         symptoms.append(SymptomInterval(start=hour, tremor=tremor, tremor_low=tremor, tremor_high=tremor,
-                                        dyskinesia=0.0, provisional=p.source == "server" and not p.final))
+                                        dyskinesia=values["p_dyskinetic"] or 0.0, **values,
+                                        provisional=p.source == "server" and not p.final))
 
     check_ins = []
     requests = db.scalars(
@@ -673,9 +737,10 @@ def monitoring_day(patient_id: UUID, day: date, staff: dict = Depends(current_st
     answered_requests = set()
     for request in requests:
         asked = as_utc(request.created_at)
-        answer = as_utc(first_answer_after(db, patient.id, asked))
+        response = first_response_after(db, patient.id, asked)
+        answer = as_utc(response.answered_at) if response else None
         answered_requests.add(answer)
-        check_ins.append(CheckIn(requested_at=asked, answered_at=answer))
+        check_ins.append(CheckIn(requested_at=asked, answered_at=answer, **check_in_answers(response)))
     for response in db.scalars(
         select(QuestionnaireResponse).where(
             QuestionnaireResponse.patient_id == patient.id,
@@ -686,7 +751,8 @@ def monitoring_day(patient_id: UUID, day: date, staff: dict = Depends(current_st
         if answered in answered_requests:
             continue
         asked = as_utc(response.period_end) if response.period_end else answered
-        check_ins.append(CheckIn(requested_at=min(asked, answered), answered_at=answered))
+        check_ins.append(CheckIn(requested_at=min(asked, answered), answered_at=answered,
+                                 **check_in_answers(response)))
     check_ins.sort(key=lambda c: c.requested_at)
 
     return MonitoringDay(

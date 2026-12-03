@@ -290,6 +290,76 @@ def test_the_day_has_every_window_the_engine_judged_for_zooming_in(client, db):
     assert empty["windows"] is None
 
 
+def test_the_day_gives_each_output_on_its_own_scale(client, db):
+    """Hours and windows carry P(OFF and awake), P(dyskinetic and awake), P(asleep) and the expected tremor
+    (0 to 2) as the engine gives them, beside the older portals' tremor (the OFF risk times 4). An engine
+    that doesn't give dyskinesia or tremor leaves them null."""
+    from uuid import UUID
+    from zoneinfo import ZoneInfo
+
+    from app.models import Prediction
+    from app.scoring.engine_scores import server_output
+
+    patient_id = enrolled_patient(client)
+    tz = ZoneInfo("America/New_York")
+    day = (datetime.now(tz) - timedelta(days=1)).date()
+    hour = datetime(day.year, day.month, day.day, 10, tzinfo=tz).astimezone(UTC)
+    old_hour = hour + timedelta(hours=1)
+    new = {"worn": True, "probs": {"state_now": [0.1] * 7}, "p_off": 0.5, "p_dyskinetic": 0.2, "p_asleep": 0.5,
+           "p_any_tremor": 0.6, "tremor_score": 0.9,
+           "windows": {"t": [0.0, 10.0], "p_off": [0.2, 0.8], "p_dyskinetic": [0.4, 0.0], "p_asleep": [0.0, 0.5],
+                       "p_any_tremor": [0.1, 0.9], "tremor": [0.1, 1.5]}}
+    old = {"worn": True, "probs": {"state_now": [0.1] * 7}, "p_off": 0.5, "p_asleep": 0.0,
+           "windows": {"t": [0.0], "p_off": [0.5], "p_asleep": [0.0]}}
+    for client_id, h, out in (("server-new", hour, new), ("server-old", old_hour, old)):
+        db.add(Prediction(patient_id=UUID(patient_id), client_id=client_id, model_id="m-v1", hour_start=h,
+                          source="server", final=True, made_at=h, output=server_output(out), payload={}))
+    db.commit()
+
+    got = client.get(f"/v1/staff/patients/{patient_id}/monitoring/days/{day.isoformat()}", headers=STAFF).json()
+    assert got["off_cutoff"] == pytest.approx(0.5) and got["off_threshold"] == pytest.approx(2.0)
+    first, second = got["symptoms"]
+    assert first["p_off"] == pytest.approx(0.25)                 # P(OFF | awake) x P(awake)
+    assert first["p_dyskinetic"] == pytest.approx(0.1) and first["dyskinesia"] == pytest.approx(0.1)
+    assert first["p_asleep"] == pytest.approx(0.5) and first["tremor_score"] == pytest.approx(0.9)
+    assert first["tremor"] == pytest.approx(1.0)                 # the older portals' OFF risk x 4, unchanged
+    assert second["p_dyskinetic"] is None and second["tremor_score"] is None and second["dyskinesia"] == 0.0
+
+    w = got["windows"]
+    assert w["p_off"] == [0.2, 0.4, 0.5]                          # x P(awake): 0.8 x 0.5
+    assert w["p_dyskinetic"] == [0.4, 0.0, None]
+    assert w["p_asleep"] == [0.0, 0.5, 0.0]
+    assert w["tremor_score"] == [0.1, 1.5, None]
+    assert w["tremor"] == [0.8, 1.6, 2.0]                         # the older portals' scale
+
+
+def test_a_check_in_on_the_day_carries_what_the_patient_answered(client):
+    patient_id = enrolled_patient(client)
+    client.post(f"/v1/staff/patients/{patient_id}/check-in-requests", headers=STAFF)
+    now = datetime.now(UTC)
+    hour = now.replace(minute=0, second=0, microsecond=0)
+    client.post("/v1/me/responses", headers=PHONE, json={
+        "client_id": "c1", "condition": "parkinsons", "answered_at": now.isoformat(),
+        "period_start": hour.isoformat(), "trigger": "care_team_request",
+        "answers": {"kinesia": "Slight akinesia (a little stiff or slow)", "tremor": "Severe", "fall": "No"},
+    })
+    later = now + timedelta(seconds=5)
+    client.post("/v1/me/responses", headers=PHONE, json={
+        "client_id": "c2", "condition": "parkinsons", "answered_at": later.isoformat(),
+        "period_start": hour.isoformat(), "trigger": "prompt", "answers": {"kinesia": "Asleep"},
+    })
+    from zoneinfo import ZoneInfo
+
+    day = now.astimezone(ZoneInfo("America/New_York")).date().isoformat()
+    check_ins = client.get(f"/v1/staff/patients/{patient_id}/monitoring/days/{day}", headers=STAFF).json()["check_ins"]
+    answered = {c["answered_at"] is not None: c for c in check_ins}
+    requested = [c for c in check_ins if c["kinesia"] == -1]
+    assert requested and requested[0]["tremor"] == 2 and requested[0]["asleep"] is False
+    asleep = [c for c in check_ins if c["asleep"]]
+    assert asleep and asleep[0]["kinesia"] is None and asleep[0]["tremor"] is None
+    assert answered[True]
+
+
 def enrolled_patient_two(client) -> str:
     """A second patient, on its own phone."""
     created = client.post("/v1/staff/patients", json={**NEW_PATIENT, "full_name": "Second Patient"},
