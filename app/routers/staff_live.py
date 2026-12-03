@@ -44,6 +44,7 @@ from app.audit import record
 from app.auth import current_staff
 from app.db import get_db
 from app.model_metrics import OFF_CUTOFF, answer_score, newest_per_hour, number, off_risk
+from app.packs import load_pack
 from app.push import notify
 from app.watch import BadChunk, read_chunk
 from app.models import (
@@ -186,6 +187,37 @@ class CheckIn(BaseModel):
     kinesia: int | None = None
     tremor: int | None = None
     asleep: bool | None = None
+
+
+class CheckInAnswer(BaseModel):
+    # The question's id in the pack (kinesia, tremor, freezing, fall), its words, and the answer chosen
+    id: str
+    question: str
+    answer: str
+
+
+class AnsweredCheckIn(BaseModel):
+    """One check-in a patient answered: for the portal's notifications, and the patient's own list."""
+    id: UUID
+    patient_id: UUID
+    patient_name: str
+    answered_at: datetime
+    # The clock hour the answers describe (UTC, on the hour); null for questions about the whole day
+    period_start: datetime | None
+    # What made them answer: care_team_request (the care team asked), prompt (the app asked), or
+    # patient (they chose to)
+    trigger: str | None
+    # As the pack scores them, as on the timeline's CheckIn
+    kinesia: int | None = None
+    tremor: int | None = None
+    asleep: bool | None = None
+    # Every question they answered and what they chose, in the pack's words and order
+    answers: list[CheckInAnswer]
+    # The model's estimate for the hour the answers describe, to set beside them; null when that
+    # hour wasn't scored (or the answers aren't about an hour)
+    model_p_off: float | None = None
+    model_tremor_score: float | None = None
+    model_p_dyskinetic: float | None = None
 
 
 class WindowScores(BaseModel):
@@ -465,6 +497,28 @@ def check_in_answers(response: QuestionnaireResponse | None) -> dict:
     return {"kinesia": answer_score(response, "kinesia"), "tremor": answer_score(response, "tremor"), "asleep": asleep}
 
 
+def answered_check_in(db: Session, response: QuestionnaireResponse, patient: Patient) -> AnsweredCheckIn:
+    """A stored check-in with its questions in words, and the model's estimate for its hour."""
+    questions = load_pack(response.condition)["questionnaire"]["questions"]
+    given = response.answers or {}
+    answers = [CheckInAnswer(id=q["id"], question=q["text"], answer=str(given[q["id"]])) for q in questions if q["id"] in given]
+    model = {}
+    if response.period_start is not None:
+        hour = as_utc(response.period_start)
+        scored = newest_scores(db, patient.id, hour, hour + timedelta(hours=1))
+        if scored:
+            _, risk, prediction = scored[0]
+            values = hour_scores(risk, prediction)
+            model = {"model_p_off": values["p_off"], "model_tremor_score": values["tremor_score"],
+                     "model_p_dyskinetic": values["p_dyskinetic"]}
+    return AnsweredCheckIn(
+        id=response.id, patient_id=patient.id, patient_name=patient_name(patient),
+        answered_at=as_utc(response.answered_at),
+        period_start=as_utc(response.period_start) if response.period_start else None,
+        trigger=response.trigger, answers=answers, **check_in_answers(response), **model,
+    )
+
+
 def off_hours_by_day(hours: list[tuple[datetime, float]], tz: ZoneInfo) -> dict[date, float]:
     days: dict[date, float] = {}
     for hour, risk in hours:
@@ -722,6 +776,26 @@ def compute_summary(db: Session, patient: Patient) -> MonitoringSummary:
 def monitoring_summary(patient_id: UUID, staff: dict = Depends(current_staff), db: Session = Depends(get_db)):
     """Averages over the last 14 days, and when the phone last sent anything."""
     return compute_summary(db, get_patient(db, patient_id))
+
+
+@router.get("/check-ins", response_model=list[AnsweredCheckIn], responses=STAFF_ERRORS)
+def answered_check_ins(
+    patient_id: UUID | None = None,
+    since: datetime | None = None,
+    limit: int = Query(30, ge=1, le=200),
+    staff: dict = Depends(current_staff),
+    db: Session = Depends(get_db),
+):
+    """The check-ins patients answered, newest first: every patient's (the portal's notifications),
+    or one patient's. `since` keeps only those answered after it."""
+    query = select(QuestionnaireResponse, Patient).join(Patient, Patient.id == QuestionnaireResponse.patient_id)
+    if patient_id is not None:
+        get_patient(db, patient_id)
+        query = query.where(QuestionnaireResponse.patient_id == patient_id)
+    if since is not None:
+        query = query.where(QuestionnaireResponse.answered_at > since)
+    rows = db.execute(query.order_by(QuestionnaireResponse.answered_at.desc()).limit(limit)).all()
+    return [answered_check_in(db, response, patient) for response, patient in rows]
 
 
 @router.get("/patients/{patient_id}/monitoring/days/{day}", response_model=MonitoringDay, responses=STAFF_ERRORS)

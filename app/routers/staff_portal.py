@@ -203,6 +203,10 @@ def patient_detail(db: Session, patient: Patient) -> PatientDetail:
     monitoring_ends_at = (
         enrolled_at + timedelta(days=enrollment.monitoring_days) if enrolled_at else None
     )
+    # Stopped early (by staff, or by the patient in the app): it ended then, not when it would have.
+    ended_at = as_utc(enrollment.ended_at) if enrollment.ended_at else None
+    if enrollment.status == "ended" and ended_at and (monitoring_ends_at is None or ended_at < monitoring_ends_at):
+        monitoring_ends_at = ended_at
     return PatientDetail(
         id=patient.id,
         full_name=patient.full_name,

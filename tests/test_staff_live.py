@@ -497,3 +497,65 @@ def test_the_day_marks_a_scheduled_dose_the_patient_skipped(client, db):
     by_time = {d["scheduled_for"]: d for d in doses}
     assert by_time["08:00"]["skipped"] is True and by_time["08:00"]["taken_at"] is None
     assert by_time["20:00"]["skipped"] is False
+
+
+# ---------- Answered check-ins (the portal's notifications) ----------
+
+
+def test_answered_check_ins_come_newest_first_in_words_with_the_patient(client):
+    first = enrolled_patient(client)
+    second = enrolled_patient_two(client)
+    now = datetime.now(UTC)
+    hour = now.replace(minute=0, second=0, microsecond=0)
+    client.post("/v1/me/responses", headers=PHONE, json={
+        "client_id": "a1", "condition": "parkinsons", "answered_at": (now - timedelta(minutes=5)).isoformat(),
+        "period_start": hour.isoformat(), "trigger": "care_team_request",
+        "answers": {"kinesia": "Slight akinesia (a little stiff or slow)", "tremor": "Severe", "fall": "No"},
+    })
+    client.post("/v1/me/responses", headers={"Authorization": "Bearer dev-phone-2"}, json={
+        "client_id": "b1", "condition": "parkinsons", "answered_at": now.isoformat(),
+        "period_start": hour.isoformat(), "trigger": "prompt", "answers": {"kinesia": "Good", "tremor": "None"},
+    })
+
+    everyone = client.get("/v1/staff/check-ins", headers=STAFF)
+    assert everyone.status_code == 200
+    rows = everyone.json()
+    assert [r["patient_id"] for r in rows] == [second, first]
+    assert rows[1]["patient_name"] == "Maria Alvarez"
+    assert rows[1]["kinesia"] == -1 and rows[1]["tremor"] == 2 and rows[1]["trigger"] == "care_team_request"
+    assert rows[1]["answers"][0] == {
+        "id": "kinesia",
+        "question": "Think of the last full hour (for example 2 to 3 pm if it is now 3:20). How was your movement?",
+        "answer": "Slight akinesia (a little stiff or slow)",
+    }
+    assert [a["answer"] for a in rows[1]["answers"]] == ["Slight akinesia (a little stiff or slow)", "Severe", "No"]
+    assert rows[1]["model_p_off"] is None  # the hour isn't scored
+
+    mine = client.get(f"/v1/staff/check-ins?patient_id={first}", headers=STAFF).json()
+    assert [r["patient_id"] for r in mine] == [first]
+    newer = client.get("/v1/staff/check-ins", params={"since": (now - timedelta(minutes=1)).isoformat()},
+                       headers=STAFF).json()
+    assert [r["patient_id"] for r in newer] == [second]
+    assert client.get("/v1/staff/check-ins", headers=PHONE).status_code in (401, 403)
+
+
+def test_monitoring_stopped_early_ends_when_it_was_stopped(client):
+    patient_id = enrolled_patient(client)
+    planned = client.get(f"/v1/staff/patients/{patient_id}", headers=STAFF).json()["monitoring_ends_at"]
+    # The patient stops sharing in the app, on day 1 of 30.
+    stopped = client.post("/v1/me/stop-sharing", json={"reason": "patient_choice"}, headers=PHONE)
+    assert stopped.status_code == 204, stopped.text
+    detail = client.get(f"/v1/staff/patients/{patient_id}", headers=STAFF).json()
+    assert detail["status"] == "ended"
+    ended = datetime.fromisoformat(detail["monitoring_ends_at"].replace("Z", "+00:00"))
+    assert ended < datetime.fromisoformat(planned.replace("Z", "+00:00"))
+    assert abs((datetime.now(UTC) - ended).total_seconds()) < 60
+
+
+def test_monitoring_stopped_by_the_care_team_ends_then_too(client):
+    patient_id = enrolled_patient(client)
+    stopped = client.post(f"/v1/staff/patients/{patient_id}/end-monitoring", json={"reason": "Readmitted"},
+                          headers=STAFF)
+    assert stopped.status_code == 204, stopped.text
+    ended = client.get(f"/v1/staff/patients/{patient_id}", headers=STAFF).json()["monitoring_ends_at"]
+    assert abs((datetime.now(UTC) - datetime.fromisoformat(ended.replace("Z", "+00:00"))).total_seconds()) < 60
