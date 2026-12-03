@@ -174,6 +174,8 @@ class DoseEvent(BaseModel):
     medicine_name: str
     scheduled_for: str | None
     taken_at: datetime | None
+    # The patient pressed Skip for this scheduled dose (a dose not logged at all isn't skipped).
+    skipped: bool = False
 
 
 class CheckIn(BaseModel):
@@ -508,6 +510,17 @@ def dose_slots(db: Session, patient_id: UUID, day: date, tz: ZoneInfo, now: date
         ).order_by(DoseRow.taken_at)
     ).all()
     unused = list(taken)
+    # Skipped doses, by the medicine and the time they were due.
+    skipped = {
+        (d.medicine_id, as_utc(d.scheduled_for).replace(second=0, microsecond=0))
+        for d in db.scalars(
+            select(DoseRow).where(
+                DoseRow.patient_id == patient_id, DoseRow.status == "skipped",
+                DoseRow.scheduled_for >= start - DOSE_WINDOW, DoseRow.scheduled_for < end + DOSE_WINDOW,
+            )
+        )
+        if d.scheduled_for is not None
+    }
     slots: list[tuple[datetime, DoseEvent]] = []
     for medicine in medicines:
         for hhmm in medicine.times or []:
@@ -531,6 +544,7 @@ def dose_slots(db: Session, patient_id: UUID, day: date, tz: ZoneInfo, now: date
                 medicine_name=medicine.name,
                 scheduled_for=f"{hour:02d}:{minute:02d}",
                 taken_at=as_utc(match.taken_at) if match else None,
+                skipped=match is None and (medicine.id, due) in skipped,
             )))
     names = {m.id: m.name for m in medicines}
     for dose in unused:

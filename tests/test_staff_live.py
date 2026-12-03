@@ -469,3 +469,31 @@ def test_raw_movement_is_for_staff_only(client):
     assert client.get(url).status_code == 401
     assert client.get(url, headers=PHONE).status_code in (401, 403)
     assert client.get(url, headers=NURSE).status_code == 200
+
+
+def test_the_day_marks_a_scheduled_dose_the_patient_skipped(client, db):
+    from app.models import Prescription
+
+    patient_id = enrolled_patient(client)
+    client.put(
+        f"/v1/staff/patients/{patient_id}/prescription",
+        json={"medicines": [{"name": "Rasagiline", "dose": "1 mg", "times": ["08:00", "20:00"]}]},
+        headers=STAFF,
+    )
+    medicine_id = client.get("/v1/me/care-plan", headers=PHONE).json()["prescriptions"][0]["id"]
+    for row in db.query(Prescription).all():                 # prescribed a few days ago
+        row.started_at = datetime.now(UTC) - timedelta(days=3)
+    db.commit()
+    from zoneinfo import ZoneInfo
+
+    tz = ZoneInfo("America/New_York")
+    day = (datetime.now(tz) - timedelta(days=1)).date()
+    due = datetime(day.year, day.month, day.day, 8, tzinfo=tz).astimezone(UTC)
+    assert client.post("/v1/me/doses", headers=PHONE, json={"doses": [
+        {"medicine_id": medicine_id, "client_id": "s1", "status": "skipped", "scheduled_for": due.isoformat()},
+    ]}).status_code in (200, 201)
+
+    doses = client.get(f"/v1/staff/patients/{patient_id}/monitoring/days/{day.isoformat()}", headers=STAFF).json()["doses"]
+    by_time = {d["scheduled_for"]: d for d in doses}
+    assert by_time["08:00"]["skipped"] is True and by_time["08:00"]["taken_at"] is None
+    assert by_time["20:00"]["skipped"] is False
