@@ -36,13 +36,28 @@ logger = logging.getLogger("mednova.monitoring")
 router = APIRouter(prefix="/v1/admin/monitoring", tags=["Admin"])
 
 ERRORS = {401: {"description": "Not signed in to Firebase"}, 403: {"description": "Not an admin"}}
-# The headline test results a release is shown with (metrics.json, the held-out patients)
+# The headline test results a release is shown with (metrics.json, the held-out patients): each the
+# first of its names the release has. MLModel renamed "_within" to "_per_patient" (2026-12-03); v1 has
+# the old names. rank_score is the score models are ranked by, only in releases since.
 HEADLINE_METRICS = {
-    "off_auc_within": "test/state_now/off_auc_within",
-    "dyskinetic_auc_within": "test/state_now/dyskinetic_auc_within",
-    "any_tremor_auc_within": "test/tremor_now/any_tremor_auc_within",
-    "asleep_auc": "test/sleep_now/asleep_auc",
+    "rank_score": ("test/overall/rank_score",),
+    "off_auc_per_patient": ("test/state_now/off_auc_per_patient", "test/state_now/off_auc_within"),
+    "dyskinetic_auc_per_patient": ("test/state_now/dyskinetic_auc_per_patient",
+                                   "test/state_now/dyskinetic_auc_within"),
+    "any_tremor_auc_per_patient": ("test/tremor_now/any_tremor_auc_per_patient",
+                                   "test/tremor_now/any_tremor_auc_within"),
+    "asleep_auc": ("test/sleep_now/asleep_auc",),
 }
+
+
+def headline(metrics: dict) -> dict[str, float]:
+    """The HEADLINE_METRICS a release's metrics have, by the first of each one's names it has."""
+    out = {}
+    for key, names in HEADLINE_METRICS.items():
+        value = next((metrics[n] for n in names if isinstance(metrics.get(n), (int, float))), None)
+        if value is not None:
+            out[key] = float(value)
+    return out
 
 
 # ---------- Shapes ----------
@@ -334,7 +349,7 @@ def monitoring_releases(admin: dict = Depends(current_admin)):
             split_hash=manifest.get("split_hash"), runs_on=manifest.get("runs_on"),
             drift_reference=drift.reference_stats(files["stats"] or {}) is not None,
             test_hours=int(hours) if isinstance(hours, (int, float)) else None,
-            headline={k: float(metrics[m]) for k, m in HEADLINE_METRICS.items() if isinstance(metrics.get(m), (int, float))},
+            headline=headline(metrics),
             bias_passed=judged.get("passed") if judged else None, bias_failed=failed,
         ))
     return ReleaseList(family=settings.model_family, active_version=active, mlflow_url=settings.mlflow_url,
