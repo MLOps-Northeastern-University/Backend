@@ -64,7 +64,7 @@ def registry(tmp_path, monkeypatch):
              {"label": "sleep_now", "metric": "asleep_auc", "column": "dbs", "gap": 0.2, "max_gap": 0.15,
               "worst_group": "yes", "status": "fail"}],
             {"rows": 10})
-    version(2, "motor_causal_transformer", {"test/state_now/off_auc_within": 0.68}, [],
+    version(2, "motor_causal_transformer", {"test/state_now/off_auc_per_patient": 0.68, "test/overall/rank_score": 0.12}, [],
             {"rows": 10, "prediction_reference": REFERENCE})
     (family / "active.json").write_text(json.dumps({"version": 1}))
     monkeypatch.setattr(settings, "model_registry", str(tmp_path))
@@ -212,7 +212,9 @@ def test_releases_list_every_version_with_its_results(client, registry):
     assert page["active_version"] == 1 and [r["version"] for r in page["releases"]] == [2, 1]
     v2, v1 = page["releases"]
     assert v1["active"] and not v2["active"]
-    assert v1["headline"] == {"off_auc_within": 0.574, "asleep_auc": 0.935} and v1["test_hours"] == 1116
+    # v1 has the old name (_within), read as the new one.
+    assert v1["headline"] == {"off_auc_per_patient": 0.574, "asleep_auc": 0.935} and v1["test_hours"] == 1116
+    assert v2["headline"] == {"rank_score": 0.12, "off_auc_per_patient": 0.68}
     assert v1["drift_reference"] is False and v2["drift_reference"] is True
     assert v1["bias_passed"] is False and [c["column"] for c in v1["bias_failed"]] == ["dbs"]
     assert v1["mlflow_run_id"] == "run1"

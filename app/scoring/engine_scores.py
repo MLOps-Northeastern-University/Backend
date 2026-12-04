@@ -10,6 +10,11 @@ hourly job always stored them): a provisional score is replaced in place as the 
 by the final one, and a final score is never replaced by a provisional one. The engine says which
 each is. A new release scores the hours again, as its own predictions. A chunk that arrives after
 its hour was scored puts the hour's score back to provisional (reopen_hours), to be scored again.
+
+A model that reads doses and check-ins (the engine's GET /v1/model says "events" in its needs, as the
+transformer does) gets them with each call (score_context): the doses the patient logged as taken,
+with the prescription's name and amount as written (the engine converts them to LEDD with the table the
+model was trained with), the check-ins' answers as scores, and whether the patient has DBS.
 """
 
 import logging
@@ -22,14 +27,25 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.engine import MAX_HOURS, EngineClient, EngineError, EngineRefused
-from app.models import Enrollment, Patient, Prediction, WristHour, as_utc
+from app.model_metrics import answer_score
+from app.models import (
+    DoseEvent,
+    Enrollment,
+    Patient,
+    Prediction,
+    Prescription,
+    QuestionnaireResponse,
+    WristHour,
+    as_utc,
+)
 
 logger = logging.getLogger("mednova.scoring")
 
 PACK = "parkinsons"
-# What the engine works out for a worn hour, besides each label's probabilities: P(OFF) if awake,
-# P(asleep), P(any tremor). model_metrics.off_risk reads the first two.
-SUMMARIES = ("p_off", "p_asleep", "p_any_tremor")
+# What the engine works out for a worn hour, besides each label's probabilities: P(OFF) and
+# P(dyskinetic) if awake, P(asleep), P(any tremor), and the expected diary tremor (0 to 2).
+# model_metrics.off_risk reads p_off and p_asleep; the portal's timeline reads them all.
+SUMMARIES = ("p_off", "p_dyskinetic", "p_asleep", "p_any_tremor", "tremor_score")
 
 
 def floor_hour(when: datetime) -> datetime:
@@ -95,7 +111,8 @@ def batches(hours: list[datetime]) -> list[list[datetime]]:
 def server_output(hour: dict) -> dict:
     """What a prediction stores for one of the engine's hours (model_metrics.off_risk reads it), with
     its worn 10-s windows when the model scores windows ({"t": seconds into the hour, "p_off",
-    "p_asleep"}), for the portal's timeline zoomed in."""
+    "p_dyskinetic", "p_asleep", "p_any_tremor", "tremor"}, as the model gives them), for the
+    portal's timeline zoomed in."""
     if not hour.get("worn"):
         return {"worn": False}
     out = {"worn": True, "probs": hour["probs"], **{k: hour[k] for k in SUMMARIES if hour.get(k) is not None}}
@@ -132,12 +149,47 @@ def save_scores(db: Session, patient: Patient, result: dict, now: datetime) -> i
     return len(result["hours"])
 
 
+# How far before a call's first hour its doses and check-ins go: the model's past (2 h) and how long a
+# dose stays marked (30 min), rounded up.
+CONTEXT_BEFORE = timedelta(hours=3)
+
+
+def score_context(db: Session, patient: Patient, hours: list[datetime]) -> dict:
+    """What a model that reads events gets with a call: the doses taken and check-ins answered from
+    CONTEXT_BEFORE the first hour to the end of the last, and the patient's DBS (None when not set)."""
+    start, end = hours[0] - CONTEXT_BEFORE, hours[-1] + timedelta(hours=1)
+    doses = db.execute(
+        select(DoseEvent.taken_at, Prescription.name, Prescription.dose)
+        .join(Prescription, Prescription.id == DoseEvent.medicine_id)
+        .where(DoseEvent.patient_id == patient.id, DoseEvent.status == "taken",
+               DoseEvent.taken_at >= start, DoseEvent.taken_at < end)
+        .order_by(DoseEvent.taken_at)
+    ).all()
+    responses = db.scalars(
+        select(QuestionnaireResponse)
+        .where(QuestionnaireResponse.patient_id == patient.id, QuestionnaireResponse.condition == PACK,
+               QuestionnaireResponse.answered_at >= start, QuestionnaireResponse.answered_at < end)
+        .order_by(QuestionnaireResponse.answered_at)
+    ).all()
+    check_ins = []
+    for response in responses:
+        kinesia, tremor = answer_score(response, "kinesia"), answer_score(response, "tremor")
+        if kinesia is not None or tremor is not None:
+            check_ins.append({"answered_at": as_utc(response.answered_at).isoformat(), "kinesia": kinesia,
+                              "tremor": tremor})
+    return {"dbs": patient.dbs,
+            "doses": [{"taken_at": as_utc(at).isoformat(), "name": name, "dose": dose or ""} for at, name, dose in doses],
+            "check_ins": check_ins}
+
+
 def score_patient(db: Session, patient: Patient, engine: EngineClient, model_id: str, now: datetime,
-                  so_far: bool = False) -> int:
-    """Score and store the patient's hours to score. Returns how many hours it stored."""
+                  so_far: bool = False, needs: tuple | list = ()) -> int:
+    """Score and store the patient's hours to score. Returns how many hours it stored. needs: what the
+    served model reads (GET /v1/model); with "events", each call carries score_context."""
     stored = 0
     for group in batches(hours_to_score(db, patient, model_id, now, so_far)):
-        result = engine.score(patient.id, patient.affected_side, group)
+        context = score_context(db, patient, group) if "events" in needs else None
+        result = engine.score(patient.id, patient.affected_side, group, context)
         if result["model_id"] != model_id:
             # The engine moved to another version since model() was asked: its hours are stored
             # under the model that scored them, and the next run fills in the rest for it.
@@ -162,11 +214,12 @@ def score_all(db: Session, engine: EngineClient, now: datetime) -> dict:
     {model_id, patients, hours, skipped: {patient: why}, failed: {patient: why}}: skipped when the
     engine refused (the record lacks what the model needs), failed when it couldn't score.
     """
-    model_id = engine.model()["model_id"]
+    served = engine.model()
+    model_id, needs = served["model_id"], tuple(served.get("needs") or ())
     summary = {"model_id": model_id, "patients": 0, "hours": 0, "skipped": {}, "failed": {}}
     for patient in parkinsons_patients(db):
         try:
-            stored = score_patient(db, patient, engine, model_id, now)
+            stored = score_patient(db, patient, engine, model_id, now, needs=needs)
         except EngineRefused as exc:
             db.rollback()
             summary["skipped"][str(patient.id)] = str(exc)

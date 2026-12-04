@@ -308,7 +308,10 @@ def waiting_requests(
 ):
     """Every patient's appointment requests (not call backs), urgent first, then oldest: the Appointments tab's
     queue. status=open (the default) is the ones waiting for a booking."""
-    query = select(PatientRequest).where(PatientRequest.type.in_(BOOKABLE))
+    query = select(PatientRequest).where(
+        PatientRequest.type.in_(BOOKABLE),
+        PatientRequest.patient_id.in_(select(Patient.id).where(Patient.archived_at.is_(None))),
+    )
     if status_filter != "all":
         query = query.where(PatientRequest.status == status_filter)
     return StaffRequestList(requests=[request_out(db, r) for r in db.scalars(urgent_then_oldest(query))])

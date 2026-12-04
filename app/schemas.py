@@ -503,6 +503,8 @@ class PatientSummary(BaseModel):
     sex: Sex | None = None
     # None when the patient isn't being monitored (pending or ended)
     flag: PatientFlagOut | None = None
+    # Set when the care team archived them (only listed with archived=true)
+    archived_at: datetime | None = None
 
 
 FlagGroup = Literal["needs_review", "data_issue"]
@@ -514,6 +516,8 @@ class PatientSearch(BaseModel):
     search: str | None = Field(default=None, max_length=100)
     status: EnrollmentStatus | None = None
     flag_group: FlagGroup | None = None
+    # True: only archived patients; false (the default): only the others
+    archived: bool = False
     limit: int = Field(default=50, ge=1, le=100)
     offset: int = Field(default=0, ge=0)
 
@@ -545,6 +549,8 @@ class PatientDetail(BaseModel):
     monitoring_ends_at: datetime | None
     push_notifications_on: bool
     prescription: list[MedicineOut]
+    # Set when the care team archived them
+    archived_at: datetime | None = None
 
 
 class PrescriptionUpdate(BaseModel):

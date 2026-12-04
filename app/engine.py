@@ -73,12 +73,22 @@ class EngineClient:
                 pass
         raise EngineError(f"the engine answered {response.status_code}: {_detail(response)}")
 
-    def score(self, patient_id, affected_side: str | None, hours: list[datetime]) -> dict:
-        """Score up to MAX_HOURS hours of the patient's (UTC hour starts; the current one may be among them)."""
+    def score(self, patient_id, affected_side: str | None, hours: list[datetime], context: dict | None = None) -> dict:
+        """Score up to MAX_HOURS hours of the patient's (UTC hour starts; the current one may be among them).
+
+        context: for a model that reads them (GET /v1/model's needs has "events"), {"dbs": bool | None,
+        "doses": [{"taken_at", "name", "dose"}], "check_ins": [{"answered_at", "kinesia", "tremor"}]}
+        (scoring/engine_scores.score_context). Left out otherwise, so an engine from before them still
+        takes the request.
+        """
         if len(hours) > MAX_HOURS:
             raise ValueError(f"{len(hours)} hours in one call; the engine takes at most {MAX_HOURS}")
         body = {"patient": {"id": str(patient_id), "affected_side": affected_side},
                 "hours": [h.isoformat() for h in hours]}
+        if context is not None:
+            body["patient"]["dbs"] = context.get("dbs")
+            body["doses"] = context.get("doses", [])
+            body["check_ins"] = context.get("check_ins", [])
         return self._call("POST", "/v1/score", body)
 
     # ---- plumbing ------------------------------------------------------------------------------

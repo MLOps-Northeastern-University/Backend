@@ -294,6 +294,10 @@ Once a minute Cloud Scheduler calls `POST /internal/scoring/dispatch`, which que
 
 Each hour is stored as a prediction with `source` `server`: P(OFF) if awake, P(asleep), P(any tremor) and every class's probability, and, for a model that scores windows, every worn 10-s window's P(OFF) if awake and P(asleep). The portal's OFF risk for an hour is P(OFF and awake), the server's where the hour has one, else the phone's.
 
+**Doses, check-ins and DBS.** A model that reads them (the engine's `GET /v1/model` lists `events` in its `needs`, as the transformer does) gets them with each call (`score_context` in `app/scoring/engine_scores.py`): the doses the patient logged as taken from 3 hours before the call's first hour, with the prescription's name and amount as the doctor typed them; the check-ins' answers as scores (kinesia −3 to 3, tremor 0 to 2); and the patient's DBS (not set is scored as no). The engine turns each dose into LEDD with the table the model was trained with (shipped in its bundle); a drug the table doesn't know is left out with a warning, and the hour is still scored. For a model that reads only the watch, nothing extra is sent, so an older engine still takes the request.
+
+**Agreement with check-ins** (nightly, `app/model_metrics.py`): each scored hour against the patient's check-in for it. OFF or not at the 0.5 cut-off (accuracy, OFF recall and precision, Brier); and, for the server's model, its likeliest state (OFF, ON, dyskinetic) and tremor level (none, slight, severe) against the answers, as balanced accuracy with the 3 × 3 table, dyskinesia recall and tremor recall. For all patients and by sex, age group and DBS, a dimension only when every group has 5+ patients.
+
 **What the portal gets.** The day view (`GET /v1/staff/patients/{id}/monitoring/days/{day}`) sends each scored hour, with `provisional` true while it's the hour so far, and `windows`: every worn 10-s window the engine judged that day, as seconds from the day's start and P(OFF and awake) on the same 0 to 4 scale as the hours. The portal's timeline groups them by how far it's zoomed in (10-minute steps for the day, down to single windows). Hours only the phone scored have no windows and keep their hourly point.
 
 ```bash
@@ -303,7 +307,7 @@ python -m scripts.check_drift        # nightly: prediction drift, and a retrain 
 
 To score on a laptop, run the engine's image there (MLModel `Model_Pipeline/serving/`, with `ENGINE_CHUNKS` the same folder as `WATCH_CHUNKS`) and set `ENGINE_URL=http://localhost:8080`: an engine on localhost is called without a token.
 
-**Drift.** Each night, the P(OFF) the server gave every worn hour is compared with how often the model said each P(OFF) band in training (the release's `stats.json` `prediction_reference`, read by `app/scoring/release.py`), as a PSI, stored as the night's `psi_p_off`. Over 0.25 for 3 nights in a row, each with 5+ patients and 200+ hours, a report goes to `DRIFT_REPORTS`; MLModel's drift workflow opens a GitHub issue from it, and retrains if nobody closes it within 24 hours. The Backend holds no GitHub credential.
+**Drift.** Each night, the P(OFF), P(dyskinetic) and P(any tremor) the server gave every worn hour are each compared with how often the model gave each band in training (the release's `stats.json` `prediction_references`; a release from before them has only P(OFF)'s, `prediction_reference`), as a PSI, stored as the night's `psi_p_off`, `psi_p_dyskinetic` and `psi_p_any_tremor`. Any of them over 0.25 for 3 nights in a row, each with 5+ patients and 200+ hours, a report goes to `DRIFT_REPORTS`; MLModel's drift workflow opens a GitHub issue from it, and retrains if nobody closes it within 24 hours. The Backend holds no GitHub credential.
 
 The 7 wrist features are checked too, shown and never acted on: `check_drift` stores `shift_<feature>` for the released model, how many training standard deviations the mean of the night's worn hours (5+ patients, 200+ hours) has moved from the release's `stats.json` `features`, and prints any over 0.5. A shift hints that the watch data changed (a new watch, a firmware update); the models don't read these 7 numbers, so it never starts a retrain.
 
@@ -427,7 +431,7 @@ Staff endpoints need a `nurse` or `doctor` role; `/v1/admin` needs `admin`, and 
 
 **Pushes** (`app/push.py`, on with `PUSH_ENABLED=true`): `new_message` (a message, an answered request), `checkin_requested`, `care_plan_changed` (prescription, monitoring days, watch wrist, care team, appointments), `lab_added`, `model_available` (a rollout or rollback) and `enrollment_ended`. A push carries only its type. A push that fails is logged and dropped; the app's hourly sync covers it.
 
-**Data deletion** (`app/retention.py`, nightly `scripts/end_and_purge.py`): ends monitoring whose days have run out, and `DATA_RETENTION_DAYS` (30 by default; 0 deletes at the next run) after monitoring ends, deletes everything the phone sent and everything sent to it. The care team's clinical record stays: the patient as registered, prescriptions, visits and signed notes. `--dry-run` says what it would do.
+**Data deletion** (`app/retention.py`, nightly `scripts/end_and_purge.py`): ends monitoring whose days have run out, archives patients `ARCHIVE_AFTER_DAYS` (1 by default) after their monitoring ended (out of the portal's lists and notifications, restorable; staff can also archive by hand, and doctors can then delete a patient for good), and `DATA_RETENTION_DAYS` (30 by default; 0 deletes at the next run) after monitoring ends, deletes everything the phone sent and everything sent to it. The care team's clinical record stays: the patient as registered, prescriptions, visits and signed notes. `--dry-run` says what it would do.
 
 ## Checks
 

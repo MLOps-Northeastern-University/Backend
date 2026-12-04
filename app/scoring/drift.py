@@ -1,4 +1,11 @@
-"""The nightly prediction-drift check: is the released model saying OFF unlike it did in training?
+"""The nightly prediction-drift check: is the released model saying OFF, dyskinesia or tremor unlike it
+did in training?
+
+Each output is checked the same way: P(OFF), P(dyskinetic) and P(any tremor) (OUTPUTS), as psi_p_off,
+psi_p_dyskinetic and psi_p_any_tremor. The bundle's stats.json has a reference for each
+(prediction_references; a release from before has only P(OFF)'s, prediction_reference, so only that one
+is checked for it). Any of them over the rule asks for a retrain. P(OFF) is described below; the other
+two are the same with their own output.
 
 Each night (a UTC day), the P(OFF) the server gave every Parkinson's patient's worn hours is
 compared with how often the model said each P(OFF) band on its own training hours: the bundle's
@@ -40,17 +47,21 @@ from app.phone_models import WRIST_FEATURES
 
 logger = logging.getLogger("mednova.scoring")
 
+# The outputs checked, each stored as psi_<output>. METRIC is P(OFF)'s, the one every release has.
+OUTPUTS = ("p_off", "p_dyskinetic", "p_any_tremor")
 METRIC = "psi_p_off"
+METRICS = tuple(f"psi_{output}" for output in OUTPUTS)
 PSI_LIMIT = 0.25
 MIN_NIGHTS = 3
 # How far a feature's mean may move, in training standard deviations, before the shift is worth a look
 SHIFT_LOOK = 0.5
 
 
-def reference_stats(stats: dict) -> dict | None:
-    """The bundle's P(OFF) reference as model_metrics.psi takes it: the inner band edges and each
-    band's share of the training hours. None when the bundle has none (a release from before it)."""
-    reference = (stats or {}).get("prediction_reference")
+def reference_stats(stats: dict, output: str = "p_off") -> dict | None:
+    """The bundle's reference for an output as model_metrics.psi takes it: the inner band edges and each
+    band's share of the training hours. None when the bundle has none for it (a release from before)."""
+    references = (stats or {}).get("prediction_references") or {}
+    reference = references.get(output) or ((stats or {}).get("prediction_reference") if output == "p_off" else None)
     if not reference or not sum(reference.get("counts", [])):
         return None
     counts = np.array(reference["counts"], dtype=float)
@@ -59,39 +70,47 @@ def reference_stats(stats: dict) -> dict | None:
 
 def night_p_off(db: Session, model_id: str, night: date) -> tuple[np.ndarray, int]:
     """The server's P(OFF) for every worn hour of the night, and how many patients they're from."""
+    return night_values(db, model_id, night, "p_off")
+
+
+def night_values(db: Session, model_id: str, night: date, output: str) -> tuple[np.ndarray, int]:
+    """The server's output (p_off, p_dyskinetic, p_any_tremor) for every worn hour of the night that has
+    it, and how many patients they're from."""
     start = datetime.combine(night, time(), UTC)
     rows = db.scalars(
         select(Prediction).where(Prediction.source == "server", Prediction.model_id == model_id,
                                  Prediction.final.is_(True),
                                  Prediction.hour_start >= start, Prediction.hour_start < start + timedelta(days=1))
     ).all()
-    worn = [p for p in rows if isinstance(p.output, dict) and p.output.get("p_off") is not None]
-    return np.array([p.output["p_off"] for p in worn], dtype=float), len({p.patient_id for p in worn})
+    worn = [p for p in rows if isinstance(p.output, dict) and p.output.get(output) is not None]
+    return np.array([p.output[output] for p in worn], dtype=float), len({p.patient_id for p in worn})
 
 
-def check_night(db: Session, released, night: date) -> ModelMetric | None:
-    """Work out and store the night's psi_p_off for the released model (replacing an earlier one)."""
-    reference = reference_stats(released.stats)
+def check_night(db: Session, released, night: date, output: str = "p_off") -> ModelMetric | None:
+    """Work out and store the night's psi_<output> for the released model (replacing an earlier one)."""
+    reference = reference_stats(released.stats, output)
+    name = f"psi_{output}"
     if reference is None:
-        logger.warning("%s's stats.json has no prediction_reference: drift isn't checked", released.model_id)
+        if output == "p_off":
+            logger.warning("%s's stats.json has no prediction_reference: drift isn't checked", released.model_id)
         return None
-    values, patients = night_p_off(db, released.model_id, night)
+    values, patients = night_values(db, released.model_id, night, output)
     enough = len(values) >= MIN_DRIFT_VALUES and patients >= MIN_PATIENTS
-    metric = ModelMetric(night=night, model_id=released.model_id, name=METRIC, slice="all",
+    metric = ModelMetric(night=night, model_id=released.model_id, name=name, slice="all",
                          value=psi(reference, values) if enough else None, count=len(values),
                          details={"patients": patients, "limit": PSI_LIMIT})
     db.execute(delete(ModelMetric).where(ModelMetric.night == night, ModelMetric.model_id == released.model_id,
-                                         ModelMetric.name == METRIC))
+                                         ModelMetric.name == name))
     db.add(metric)
     db.commit()
     return metric
 
 
-def drift_nights(db: Session, model_id: str, night: date) -> list[ModelMetric] | None:
-    """The last MIN_NIGHTS nights' psi_p_off up to night, if every one of them is over the limit."""
+def drift_nights(db: Session, model_id: str, night: date, metric: str = METRIC) -> list[ModelMetric] | None:
+    """The last MIN_NIGHTS nights' psi of one output up to night, if every one of them is over the limit."""
     nights = [night - timedelta(days=i) for i in range(MIN_NIGHTS)]
     found = {m.night: m for m in db.scalars(
-        select(ModelMetric).where(ModelMetric.model_id == model_id, ModelMetric.name == METRIC,
+        select(ModelMetric).where(ModelMetric.model_id == model_id, ModelMetric.name == metric,
                                   ModelMetric.night.in_(nights)))}
     rows = [found.get(n) for n in nights]
     if all(m is not None and m.value is not None and m.value > PSI_LIMIT for m in rows):
@@ -99,17 +118,25 @@ def drift_nights(db: Session, model_id: str, night: date) -> list[ModelMetric] |
     return None
 
 
-def write_report(released, night: date, nights: list[ModelMetric]) -> str:
-    """The report asking for a retrain, for MLModel's drift workflow. Returns where it went."""
+def write_report(released, night: date, nights: list[ModelMetric], others: dict | None = None) -> str:
+    """The report asking for a retrain, for MLModel's drift workflow. Returns where it went. nights are
+    the first output's over the rule; others, any more outputs over it too ({metric: nights})."""
+    metric = nights[0].name if nights else METRIC
+
+    def listed(rows):
+        return [{"night": m.night.isoformat(), "psi": round(m.value, 4), "hours": m.count,
+                 "patients": (m.details or {}).get("patients")} for m in sorted(rows, key=lambda m: m.night)]
+
     report = {
         "model_id": released.model_id,
         "version": released.version,
         "candidate": released.candidate,
         "night": night.isoformat(),
-        "rule": f"{METRIC} over {PSI_LIMIT} for {MIN_NIGHTS} nights in a row, each with {MIN_PATIENTS}+ patients "
+        "metric": metric,
+        "rule": f"{metric} over {PSI_LIMIT} for {MIN_NIGHTS} nights in a row, each with {MIN_PATIENTS}+ patients "
                 f"and {MIN_DRIFT_VALUES}+ hours",
-        "nights": [{"night": m.night.isoformat(), "psi": round(m.value, 4), "hours": m.count,
-                    "patients": (m.details or {}).get("patients")} for m in sorted(nights, key=lambda m: m.night)],
+        "nights": listed(nights),
+        "also_over": {name: listed(rows) for name, rows in (others or {}).items()},
         "made_at": datetime.now(UTC).isoformat(timespec="seconds"),
     }
     location = f"{settings.drift_reports.rstrip('/')}/{released.model_id}-{night.isoformat()}.json"
@@ -128,20 +155,33 @@ def write_report(released, night: date, nights: list[ModelMetric]) -> str:
 
 
 def check(db: Session, released, night: date) -> dict:
-    """The whole nightly check: the night's psi_p_off, and the report if the rule now holds."""
-    metric = check_night(db, released, night)
-    nights = drift_nights(db, released.model_id, night) if metric is not None else None
-    report = write_report(released, night, nights) if nights else None
-    record_alert(db, released, night, metric, report)
-    return {"psi": None if metric is None else metric.value, "hours": 0 if metric is None else metric.count,
-            "report": report}
+    """The whole nightly check: the night's psi of every output the release has a reference for, and one
+    report if any of them now holds the rule (P(OFF) first)."""
+    metrics = {output: check_night(db, released, night, output) for output in OUTPUTS}
+    over = {}
+    for output, metric in metrics.items():
+        nights = drift_nights(db, released.model_id, night, metric.name) if metric is not None else None
+        if nights:
+            over[metric.name] = nights
+    report = None
+    if over:
+        first, *rest = over
+        report = write_report(released, night, over[first], {name: over[name] for name in rest})
+    for output, metric in metrics.items():
+        if output == "p_off" or metric is not None:
+            record_alert(db, released, night, metric, report if metric is not None and metric.name in over else None,
+                         output)
+    p_off = metrics["p_off"]
+    return {"psi": None if p_off is None else p_off.value, "hours": 0 if p_off is None else p_off.count,
+            "report": report,
+            "psis": {f"psi_{o}": m.value for o, m in metrics.items() if m is not None}}
 
 
-def nights_over(db: Session, model_id: str, night: date) -> int:
-    """How many nights in a row, up to night, psi_p_off has been over the limit (up to MIN_NIGHTS)."""
+def nights_over(db: Session, model_id: str, night: date, metric: str = METRIC) -> int:
+    """How many nights in a row, up to night, an output's psi has been over the limit (up to MIN_NIGHTS)."""
     count = 0
     for i in range(MIN_NIGHTS):
-        m = db.scalar(select(ModelMetric).where(ModelMetric.model_id == model_id, ModelMetric.name == METRIC,
+        m = db.scalar(select(ModelMetric).where(ModelMetric.model_id == model_id, ModelMetric.name == metric,
                                                 ModelMetric.night == night - timedelta(days=i)))
         if m is None or m.value is None or m.value <= PSI_LIMIT:
             break
@@ -149,33 +189,37 @@ def nights_over(db: Session, model_id: str, night: date) -> int:
     return count
 
 
-def record_alert(db: Session, released, night: date, metric: ModelMetric | None, report: str | None) -> None:
-    """Keep the admin area's drift alert (app/system_alerts.py) in step with tonight's check: open
-    while psi_p_off is over the limit, closed once it's back under. And say so when drift can't be
-    checked at all (a release without a prediction reference)."""
+def record_alert(db: Session, released, night: date, metric: ModelMetric | None, report: str | None,
+                 output: str = "p_off") -> None:
+    """Keep the admin area's drift alert for one output (app/system_alerts.py) in step with tonight's
+    check: open while its psi is over the limit, closed once it's back under. And, for P(OFF), say so
+    when drift can't be checked at all (a release without a prediction reference)."""
     from app import system_alerts
 
+    name = f"psi_{output}"
     unchecked = f"drift-unchecked:{released.model_id}"
-    if metric is None and reference_stats(released.stats) is None:
+    if output == "p_off" and metric is None and reference_stats(released.stats) is None:
         system_alerts.upsert(db, key=unchecked, source="drift", severity="info",
                              title=f"Drift isn't checked for {released.model_id}",
                              detail="Its stats.json has no prediction_reference (it was exported before the "
                                     "export wrote one). A release trained since then has it.")
         db.commit()
         return
-    system_alerts.close(db, unchecked)
-    key = f"drift:{released.model_id}"
+    if output == "p_off":
+        system_alerts.close(db, unchecked)
+    # P(OFF)'s key as before, so an alert opened before the other outputs were checked is the same one
+    key = f"drift:{released.model_id}" if output == "p_off" else f"drift:{released.model_id}:{name}"
     if metric is not None and metric.value is not None and metric.value > PSI_LIMIT:
-        over = nights_over(db, released.model_id, night)
+        over = nights_over(db, released.model_id, night, name)
         if report:
             system_alerts.upsert(db, key=key, source="drift", severity="critical", url=report,
                                  title=f"Drift report: a retrain is requested for {released.model_id}",
-                                 detail=f"psi_p_off over {PSI_LIMIT} for {MIN_NIGHTS} nights in a row "
+                                 detail=f"{name} over {PSI_LIMIT} for {MIN_NIGHTS} nights in a row "
                                         f"({metric.value:.3f} on {night}). MLModel's Drift workflow opens an "
                                         "issue; the retrain starts 24 h later unless it's closed.")
         else:
             system_alerts.upsert(db, key=key, source="drift", severity="warning",
-                                 title=f"psi_p_off over {PSI_LIMIT} for {over} night{'s' if over != 1 else ''}",
+                                 title=f"{name} over {PSI_LIMIT} for {over} night{'s' if over != 1 else ''}",
                                  detail=f"{metric.value:.3f} on {night}. {MIN_NIGHTS} nights in a row, each with "
                                         f"{MIN_PATIENTS}+ patients, write a drift report and ask for a retrain.")
     elif metric is not None and metric.value is not None:

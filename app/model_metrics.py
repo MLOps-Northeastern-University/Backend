@@ -5,8 +5,14 @@ For each model (model_id set):
     predictions, off_risk_mean, nudge_rate, latency_ms_p95
         what the phones scored
     checkin_pairs, off_recall, off_precision, accuracy, brier
-        each scored hour against the patient's check-in for that hour, for all
-        patients and by sex and age group
+        each scored hour against the patient's check-in for that hour (OFF or
+        not), for all patients and by sex, age group and DBS
+    state_balanced_accuracy, dyskinetic_recall
+        the server's state (OFF, ON, dyskinetic: the likeliest) against the
+        check-in's movement answer; details hold the 3 x 3 table
+    tremor_balanced_accuracy, tremor_recall
+        the server's tremor (none, slight, severe) against the check-in's tremor
+        answer; tremor_recall is "any tremor"; details hold the 3 x 3 table
     psi_<input>
         how far each input has drifted from the model's training data, over
         the last DRIFT_NIGHTS nights
@@ -48,6 +54,9 @@ OFF_SCORES = {-3, -2, -1}
 MIN_PATIENTS = 5
 # MLModel's age groups (config/pipeline.yaml, bias age_bins and age_labels), from and below
 AGE_GROUPS = [(0, 55, "<55"), (55, 65, "55-64"), (65, 200, "65+")]
+# The model's waking states and tremor levels, in the order the 3 x 3 tables list them
+STATES = ("off", "on", "dyskinetic")
+TREMORS = ("none", "slight", "severe")
 # An hour the model can use is worn and at least this much recorded (MLModel's min_valid_fraction)
 MIN_VALID_FRACTION = 0.8
 # Drift: a share of 0 counts as this, so an empty bin doesn't divide by 0
@@ -109,6 +118,8 @@ def slices_of(patient: Patient | None) -> list[str]:
         slices.append(f"sex={patient.sex}")
     if patient is not None and age_group(patient.age):
         slices.append(f"age_group={age_group(patient.age)}")
+    if patient is not None and patient.dbs is not None:
+        slices.append(f"dbs={'yes' if patient.dbs else 'no'}")
     return slices
 
 
@@ -129,6 +140,55 @@ def off_risk(prediction: Prediction) -> float | None:
             return None              # an hour with no worn window
         return number(output["p_off"]) * (1 - (number(output.get("p_asleep")) or 0.0))
     return number(output[0]) if isinstance(output, list) and output else None
+
+
+def server_state(prediction: Prediction) -> int | None:
+    """The server's likeliest waking state for the hour, as an index of STATES: OFF, ON (what's left)
+    or dyskinetic, from its P(OFF) and P(dyskinetic) if awake. None for a phone's or an unworn hour."""
+    output = prediction.output
+    if prediction.source != "server" or not isinstance(output, dict):
+        return None
+    p_off, p_dys = number(output.get("p_off")), number(output.get("p_dyskinetic"))
+    if p_off is None or p_dys is None:
+        return None
+    return int(np.argmax([p_off, max(0.0, 1.0 - p_off - p_dys), p_dys]))
+
+
+def server_tremor(prediction: Prediction) -> tuple[int, float] | None:
+    """The server's tremor for the hour: (likeliest level, an index of TREMORS; P(any tremor)). From its
+    tremor probabilities, else its expected tremor (0 to 2). None for a phone's or an unworn hour."""
+    output = prediction.output
+    if prediction.source != "server" or not isinstance(output, dict):
+        return None
+    probs = (output.get("probs") or {}).get("tremor_now")
+    if isinstance(probs, list) and len(probs) == 3 and all(number(p) is not None for p in probs):
+        return int(np.argmax(probs)), 1.0 - float(probs[0])
+    score, any_tremor = number(output.get("tremor_score")), number(output.get("p_any_tremor"))
+    if score is None or any_tremor is None:
+        return None
+    return int(min(2, max(0, round(score)))), any_tremor
+
+
+def class_agreement(prefix: str, classes: tuple, pairs: list[tuple]) -> list[tuple]:
+    """(name, value, count, details) for (patient_id, model's class, check-in's class) pairs: the
+    balanced accuracy (each answer the patient gives counts the same, so a model that always says the
+    common one scores no better than chance) with the 3 x 3 table, rows the check-in, columns the model."""
+    matrix = np.zeros((len(classes), len(classes)), dtype=int)
+    for _, said, told in pairs:
+        matrix[told, said] += 1
+    answered = matrix.sum(axis=1)
+    recalls = [matrix[i, i] / answered[i] for i in range(len(classes)) if answered[i]]
+    details = {"classes": list(classes), "matrix": matrix.tolist(), "patients": len({p[0] for p in pairs})}
+    return [(f"{prefix}_balanced_accuracy", float(np.mean(recalls)) if recalls else None, len(pairs), details)]
+
+
+def recall(name: str, pairs: list[tuple]) -> list[tuple]:
+    """(name, value, count, details) for (patient_id, model said yes, patient said yes) pairs: of the hours
+    the patient said yes, the share the model said yes too."""
+    told = [p for p in pairs if p[2]]
+    caught = sum(1 for p in told if p[1])
+    details = {"cutoff": OFF_CUTOFF, "caught": caught, "told": len(told), "patients": len({p[0] for p in pairs})}
+    return [(name, caught / len(told) if told else None, len(told), details)]
 
 
 def answer_score(response: QuestionnaireResponse, question_id: str) -> int | None:
@@ -219,15 +279,19 @@ def compute_night(db: Session, night: date) -> int:
     drift_window = phone_predictions(db, start - timedelta(days=DRIFT_NIGHTS - 1), end)
 
     # The newest check-in about each patient's hour that answered kinesia. One
-    # that skipped it (only tremor, say) keeps the label; Asleep takes it away
-    checkins = {}
+    # that skipped it (only tremor, say) keeps the label; Asleep takes it away.
+    # Tremor the same way, on its own.
+    checkins, tremors = {}, {}
     for response in db.scalars(
         select(QuestionnaireResponse)
         .where(QuestionnaireResponse.period_start >= start, QuestionnaireResponse.period_start < end)
         .order_by(QuestionnaireResponse.answered_at)
     ):
+        hour = (response.patient_id, as_utc(response.period_start))
         if "kinesia" in response.answers:
-            checkins[(response.patient_id, as_utc(response.period_start))] = kinesia_score(response)
+            checkins[hour] = kinesia_score(response)
+        if "tremor" in response.answers:
+            tremors[hour] = answer_score(response, "tremor")
 
     for model_id, scored in sorted(by_model.items()):
         model = models.get(model_id)
@@ -249,13 +313,29 @@ def compute_night(db: Session, night: date) -> int:
         # Against the check-ins, for all patients and for each dimension whose
         # groups all have at least MIN_PATIENTS
         pairs_by_slice = defaultdict(list)
+        # The server's states and tremor against the check-ins too (a phone's model gives OFF risk only)
+        states_by_slice, dyskinetic_by_slice = defaultdict(list), defaultdict(list)
+        tremor_by_slice, any_tremor_by_slice = defaultdict(list), defaultdict(list)
         for p in scored:
-            score = checkins.get((p.patient_id, as_utc(p.hour_start))) if p.hour_start else None
+            hour = (p.patient_id, as_utc(p.hour_start)) if p.hour_start else None
+            score = checkins.get(hour) if hour else None
+            told_tremor = tremors.get(hour) if hour else None
+            groups = slices_of(patients.get(p.patient_id))
             risk = off_risk(p)
-            if score is None or risk is None:
-                continue
-            for name in slices_of(patients.get(p.patient_id)):
-                pairs_by_slice[name].append((p.patient_id, risk, score in OFF_SCORES))
+            if score is not None and risk is not None:
+                for name in groups:
+                    pairs_by_slice[name].append((p.patient_id, risk, score in OFF_SCORES))
+            state = server_state(p) if score is not None else None
+            if state is not None:
+                told = int(np.sign(score)) + 1                      # -3..-1 OFF, 0 ON, +1..+3 dyskinetic
+                for name in groups:
+                    states_by_slice[name].append((p.patient_id, state, told))
+                    dyskinetic_by_slice[name].append((p.patient_id, state == 2, told == 2))
+            tremor = server_tremor(p) if told_tremor is not None else None
+            if tremor is not None:
+                for name in groups:
+                    tremor_by_slice[name].append((p.patient_id, tremor[0], told_tremor))
+                    any_tremor_by_slice[name].append((p.patient_id, tremor[1] >= OFF_CUTOFF, told_tremor >= 1))
         held_back = {
             name.split("=")[0] for name, pairs in pairs_by_slice.items()
             if name != "all" and len({pair[0] for pair in pairs}) < MIN_PATIENTS
@@ -265,6 +345,17 @@ def compute_night(db: Session, night: date) -> int:
                 continue
             for metric, value, count, details in agreement(pairs):
                 add(model_id, metric, value, count, name, details)
+        for by_slice, measure in ((states_by_slice, lambda ps: class_agreement("state", STATES, ps)),
+                                  (dyskinetic_by_slice, lambda ps: recall("dyskinetic_recall", ps)),
+                                  (tremor_by_slice, lambda ps: class_agreement("tremor", TREMORS, ps)),
+                                  (any_tremor_by_slice, lambda ps: recall("tremor_recall", ps))):
+            small = {name.split("=")[0] for name, ps in by_slice.items()
+                     if name != "all" and len({x[0] for x in ps}) < MIN_PATIENTS}
+            for name, ps in sorted(by_slice.items()):
+                if name.split("=")[0] in small:
+                    continue
+                for metric, value, count, details in measure(ps):
+                    add(model_id, metric, value, count, name, details)
 
         # Drift of the inputs the model was given from its training data, over
         # DRIFT_NIGHTS nights. With too few the row has its count but no value

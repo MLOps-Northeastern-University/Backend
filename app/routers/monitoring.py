@@ -36,13 +36,28 @@ logger = logging.getLogger("mednova.monitoring")
 router = APIRouter(prefix="/v1/admin/monitoring", tags=["Admin"])
 
 ERRORS = {401: {"description": "Not signed in to Firebase"}, 403: {"description": "Not an admin"}}
-# The headline test results a release is shown with (metrics.json, the held-out patients)
+# The headline test results a release is shown with (metrics.json, the held-out patients): each the
+# first of its names the release has. MLModel renamed "_within" to "_per_patient" (2026-12-03); v1 has
+# the old names. rank_score is the score models are ranked by, only in releases since.
 HEADLINE_METRICS = {
-    "off_auc_within": "test/state_now/off_auc_within",
-    "dyskinetic_auc_within": "test/state_now/dyskinetic_auc_within",
-    "any_tremor_auc_within": "test/tremor_now/any_tremor_auc_within",
-    "asleep_auc": "test/sleep_now/asleep_auc",
+    "rank_score": ("test/overall/rank_score",),
+    "off_auc_per_patient": ("test/state_now/off_auc_per_patient", "test/state_now/off_auc_within"),
+    "dyskinetic_auc_per_patient": ("test/state_now/dyskinetic_auc_per_patient",
+                                   "test/state_now/dyskinetic_auc_within"),
+    "any_tremor_auc_per_patient": ("test/tremor_now/any_tremor_auc_per_patient",
+                                   "test/tremor_now/any_tremor_auc_within"),
+    "asleep_auc": ("test/sleep_now/asleep_auc",),
 }
+
+
+def headline(metrics: dict) -> dict[str, float]:
+    """The HEADLINE_METRICS a release's metrics have, by the first of each one's names it has."""
+    out = {}
+    for key, names in HEADLINE_METRICS.items():
+        value = next((metrics[n] for n in names if isinstance(metrics.get(n), (int, float))), None)
+        if value is not None:
+            out[key] = float(value)
+    return out
 
 
 # ---------- Shapes ----------
@@ -65,13 +80,25 @@ class ScoringStatus(BaseModel):
     hours_last_24h: int
 
 
+class DriftOutput(BaseModel):
+    """One output's drift: P(OFF), P(dyskinetic) or P(any tremor) (app/scoring/drift.py, OUTPUTS)."""
+    output: str                    # p_off, p_dyskinetic, p_any_tremor
+    metric: str                    # psi_<output>
+    checked: bool                  # False when the release has no reference for it
+    latest_night: date | None
+    latest_psi: float | None
+    nights_over: int
+
+
 class DriftStatus(BaseModel):
+    # P(OFF)'s, as before; outputs has every output's, P(OFF) first. Any of them over the rule asks for a retrain.
     checked: bool                  # False when the release has no prediction reference
     latest_night: date | None
     latest_psi: float | None
     nights_over: int
     nights_needed: int
     limit: float
+    outputs: list[DriftOutput] = []
 
 
 class AlertCounts(BaseModel):
@@ -217,6 +244,18 @@ def monitoring_status(admin: dict = Depends(current_admin), db: Session = Depend
     last_scored = db.scalar(select(func.max(Prediction.received_at)).where(Prediction.source == "server"))
     hours_24h = db.scalar(select(func.count()).select_from(Prediction).where(
         Prediction.source == "server", Prediction.final.is_(True), Prediction.hour_start >= now - timedelta(hours=24)))
+    outputs = []
+    for output in drift.OUTPUTS:
+        name = f"psi_{output}"
+        newest = None
+        if model_id:
+            newest = db.scalar(select(ModelMetric).where(ModelMetric.model_id == model_id, ModelMetric.name == name)
+                               .order_by(ModelMetric.night.desc()).limit(1))
+        outputs.append(DriftOutput(
+            output=output, metric=name,
+            checked=release is None or drift.reference_stats(release.stats, output) is not None,
+            latest_night=newest.night if newest else None, latest_psi=newest.value if newest else None,
+            nights_over=drift.nights_over(db, model_id, newest.night, name) if newest else 0))
     latest = None
     if model_id:
         latest = db.scalar(select(ModelMetric).where(ModelMetric.model_id == model_id, ModelMetric.name == drift.METRIC)
@@ -233,7 +272,7 @@ def monitoring_status(admin: dict = Depends(current_admin), db: Session = Depend
         drift=DriftStatus(checked=checked, latest_night=latest.night if latest else None,
                           latest_psi=latest.value if latest else None,
                           nights_over=drift.nights_over(db, model_id, latest.night) if latest else 0,
-                          nights_needed=drift.MIN_NIGHTS, limit=drift.PSI_LIMIT),
+                          nights_needed=drift.MIN_NIGHTS, limit=drift.PSI_LIMIT, outputs=outputs),
         alerts=AlertCounts(open=open_count, acknowledged=acked),
     )
 
@@ -334,7 +373,7 @@ def monitoring_releases(admin: dict = Depends(current_admin)):
             split_hash=manifest.get("split_hash"), runs_on=manifest.get("runs_on"),
             drift_reference=drift.reference_stats(files["stats"] or {}) is not None,
             test_hours=int(hours) if isinstance(hours, (int, float)) else None,
-            headline={k: float(metrics[m]) for k, m in HEADLINE_METRICS.items() if isinstance(metrics.get(m), (int, float))},
+            headline=headline(metrics),
             bias_passed=judged.get("passed") if judged else None, bias_failed=failed,
         ))
     return ReleaseList(family=settings.model_family, active_version=active, mlflow_url=settings.mlflow_url,

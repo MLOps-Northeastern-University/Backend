@@ -188,14 +188,16 @@ def test_an_hour_not_worn_is_stored_without_values(db, patient):
 
 
 class FakeEngine:
-    def __init__(self, model_id="m-v1", refuse=None, fail=None):
+    def __init__(self, model_id="m-v1", refuse=None, fail=None, needs=("windows",)):
         self.model_id, self.refuse, self.fail, self.calls = model_id, refuse, fail, []
+        self.needs, self.contexts = list(needs), []
 
     def model(self):
-        return {"model_id": "m-v1"}
+        return {"model_id": "m-v1", "needs": self.needs}
 
-    def score(self, patient_id, side, hours):
+    def score(self, patient_id, side, hours, context=None):
         self.calls.append((patient_id, side, hours))
+        self.contexts.append(context)
         if self.refuse:
             raise EngineRefused(self.refuse)
         if self.fail:
@@ -321,3 +323,61 @@ def test_an_hours_windows_are_stored_with_it(db, patient):
     save_scores(db, patient, scored, NOW)
     db.commit()
     assert stored(db, patient)[0].output["windows"] == {"t": [0.0, 10.0], "p_off": [0.2, 0.4], "p_asleep": [0.0, 0.1]}
+
+
+# ---- a model that reads doses and check-ins --------------------------------------------------------------
+
+def test_a_model_reading_events_gets_doses_check_ins_and_dbs_and_one_that_doesnt_gets_none(db, patient):
+    from app.models import DoseEvent, Prescription, QuestionnaireResponse
+
+    eleven = NOW.replace(minute=0) - H
+    wrist_hour(db, patient, eleven)
+    sinemet = Prescription(patient_id=patient.id, name="Sinemet", dose="25/100 mg", times=["08:00"],
+                           prescribed_by="dr")
+    db.add(sinemet)
+    db.flush()
+    db.add_all([
+        DoseEvent(patient_id=patient.id, client_id="d1", medicine_id=sinemet.id, status="taken",
+                  taken_at=eleven - timedelta(minutes=40)),
+        DoseEvent(patient_id=patient.id, client_id="d2", medicine_id=sinemet.id, status="skipped"),
+        DoseEvent(patient_id=patient.id, client_id="d3", medicine_id=sinemet.id, status="taken",
+                  taken_at=eleven - timedelta(hours=6)),                            # before the context
+        QuestionnaireResponse(patient_id=patient.id, client_id="c1", condition="parkinsons", pack_version=1,
+                              answered_at=eleven - timedelta(minutes=10), period_start=eleven - H,
+                              answers={"kinesia": "Discomforting akinesia (stiff and slow)", "tremor": "Slight"},
+                              trigger="prompt"),
+    ])
+    patient.dbs = True
+    db.commit()
+
+    plain = FakeEngine()
+    score_all(db, plain, NOW)
+    assert plain.contexts == [None]
+
+    db.query(Prediction).delete()
+    db.commit()
+    reads = FakeEngine(needs=("windows", "events", "patients"))
+    score_all(db, reads, NOW)
+    [context] = reads.contexts
+    assert context["dbs"] is True
+    assert context["doses"] == [{"taken_at": (eleven - timedelta(minutes=40)).isoformat(), "name": "Sinemet",
+                                 "dose": "25/100 mg"}]
+    assert context["check_ins"] == [{"answered_at": (eleven - timedelta(minutes=10)).isoformat(), "kinesia": -2,
+                                     "tremor": 1}]
+
+
+def test_the_client_sends_the_context_only_when_given():
+    bodies = []
+
+    def handler(request):
+        import json
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, json={"model_id": "m-v1", "version": 1, "candidate": "c", "hours": []})
+
+    engine, _ = client_with(handler)
+    hour = NOW.replace(minute=0) - H
+    engine.score("p1", "left", [hour])
+    engine.score("p1", "left", [hour], {"dbs": None, "doses": [], "check_ins": []})
+    assert set(bodies[0]) == {"patient", "hours"} and bodies[0]["patient"] == {"id": "p1", "affected_side": "left"}
+    assert bodies[1]["patient"]["dbs"] is None and bodies[1]["doses"] == [] and bodies[1]["check_ins"] == []
+
