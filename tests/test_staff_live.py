@@ -506,7 +506,8 @@ def test_answered_check_ins_come_newest_first_in_words_with_the_patient(client):
     first = enrolled_patient(client)
     second = enrolled_patient_two(client)
     now = datetime.now(UTC)
-    hour = now.replace(minute=0, second=0, microsecond=0)
+    # The hour started at least 10 minutes ago, so both answers come after it at any minute.
+    hour = (now - timedelta(minutes=10)).replace(minute=0, second=0, microsecond=0)
     client.post("/v1/me/responses", headers=PHONE, json={
         "client_id": "a1", "condition": "parkinsons", "answered_at": (now - timedelta(minutes=5)).isoformat(),
         "period_start": hour.isoformat(), "trigger": "care_team_request",
