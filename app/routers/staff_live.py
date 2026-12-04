@@ -639,6 +639,8 @@ def get_inbox(staff: dict = Depends(current_staff), db: Session = Depends(get_db
     conversations = []
     for patient_id in patient_ids:
         patient = db.get(Patient, patient_id)
+        if patient.archived_at is not None:
+            continue
         thread = thread_of(db, patient)
         if not thread:
             continue
@@ -792,6 +794,9 @@ def answered_check_ins(
     if patient_id is not None:
         get_patient(db, patient_id)
         query = query.where(QuestionnaireResponse.patient_id == patient_id)
+    else:
+        # The notifications leave out archived patients; their own page still lists theirs.
+        query = query.where(Patient.archived_at.is_(None))
     if since is not None:
         query = query.where(QuestionnaireResponse.answered_at > since)
     rows = db.execute(query.order_by(QuestionnaireResponse.answered_at.desc()).limit(limit)).all()

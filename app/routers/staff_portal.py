@@ -9,7 +9,10 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, contains_eager
 
 from app.audit import record
-from app.auth import current_staff
+from app.auth import current_admin, current_staff
+from app.chunk_copies import chunk_copies
+from app.config import settings
+from app.engine_store import delete_patient as delete_engine_hours
 from app.clinic import AlertThresholds, thresholds_for
 from app.db import get_db
 from app.enrollment import create_patient_with_code
@@ -18,7 +21,7 @@ from app.medicines import current_medicines, replace_prescription
 from app.models import Enrollment, Patient, as_utc, utc_now
 from app.patient_data import DEFAULT_WATCH_SETTINGS
 from app.push import notify, notify_token
-from app.retention import end_now
+from app.retention import delete_for_good, end_now
 from app.scoring.pace import LIVE_PACE, pace_of
 from app.schemas import (
     CreatePatientRequest,
@@ -69,6 +72,13 @@ class LiveMode(BaseModel):
 
 class EndMonitoring(BaseModel):
     reason: str = Field(min_length=1, max_length=500)
+
+
+class DeletePatient(BaseModel):
+    """The patient's full name, typed by the admin as they see it, to confirm. In the body, so it
+    stays out of URLs and logs."""
+
+    confirm_name: str = Field(min_length=1, max_length=200)
 
 
 def find_patient(db: Session, patient_id: UUID) -> Patient:
@@ -133,11 +143,12 @@ def patient_page(
     flag_group: str | None,
     limit: int,
     offset: int,
+    archived: bool = False,
 ) -> PatientList:
     """One page of the list: most urgent first (needs review, data issues, stable, then patients
     not being monitored), then by name. Flags are worked out for every matching patient before
     paging, which is fine for a clinic's list of a few hundred."""
-    filters = []
+    filters = [Patient.archived_at.is_not(None) if archived else Patient.archived_at.is_(None)]
     if status_filter:
         filters.append(Enrollment.status == status_filter)
     if search and search.strip():
@@ -168,6 +179,7 @@ def patient_page(
                 age=patient.age,
                 sex=patient.sex,
                 flag=PatientFlagOut(**flag.model_dump()) if flag else None,
+                archived_at=patient.archived_at,
             )
             for patient, flag in rows[offset : offset + limit]
         ],
@@ -181,20 +193,21 @@ def list_patients(
     ),
     search: str | None = Query(default=None, max_length=100, description="Part of the patient's name"),
     flag_group: FlagGroup | None = Query(default=None, description="Only patients who need review, or have a data issue"),
+    archived: bool = Query(default=False, description="Only archived patients (default: only the others)"),
     limit: int = Query(default=50, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
     staff: dict = Depends(current_staff),
     db: Session = Depends(get_db),
 ):
     """The dashboard's patient list, most urgent first. A search here puts the name in the URL;
-    POST /v1/staff/patients/search keeps it out of logs."""
-    return patient_page(db, search, status_filter, flag_group, limit, offset)
+    POST /v1/staff/patients/search keeps it out of logs. Archived patients only with archived=true."""
+    return patient_page(db, search, status_filter, flag_group, limit, offset, archived)
 
 
 @router.post("/patients/search", response_model=PatientList, responses=STAFF_ERRORS)
 def search_patients(body: PatientSearch, staff: dict = Depends(current_staff), db: Session = Depends(get_db)):
     """The same list as GET /v1/staff/patients, with the search in the body."""
-    return patient_page(db, body.search, body.status, body.flag_group, body.limit, body.offset)
+    return patient_page(db, body.search, body.status, body.flag_group, body.limit, body.offset, body.archived)
 
 
 def patient_detail(db: Session, patient: Patient) -> PatientDetail:
@@ -226,6 +239,7 @@ def patient_detail(db: Session, patient: Patient) -> PatientDetail:
         monitoring_ends_at=monitoring_ends_at,
         push_notifications_on=enrollment.push_token is not None,
         prescription=current_medicines(db, patient.id),
+        archived_at=patient.archived_at,
     )
 
 
@@ -402,4 +416,84 @@ def end_monitoring_now(
     record(db, staff, "monitoring.ended", patient_id=patient_id)
     db.commit()
     notify_token(token, "enrollment_ended")
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+# ---------- Archive, restore, delete ----------
+
+
+@router.post(
+    "/patients/{patient_id}/archive",
+    response_model=PatientDetail,
+    responses={**STAFF_ERRORS, **NOT_FOUND, 409: {"description": "Monitoring is active, or already archived"}},
+)
+def archive_patient(patient_id: UUID, staff: dict = Depends(current_staff), db: Session = Depends(get_db)):
+    """Archive a patient: out of the patient list, the notifications, the inbox and the appointment
+    queue, with every record kept. Not while monitoring is active: end it first. A code the patient
+    hasn't used stops working. POST .../restore undoes it."""
+    patient = find_patient(db, patient_id)
+    if patient.archived_at is not None:
+        raise HTTPException(status.HTTP_409_CONFLICT, "This patient is already archived.")
+    enrollment = patient.enrollment
+    if enrollment.status == "active":
+        raise HTTPException(status.HTTP_409_CONFLICT, "End monitoring before archiving this patient.")
+    if enrollment.status == "pending":
+        enrollment.code_hash = None
+        enrollment.code_expires_at = None
+    patient.archived_at = utc_now()
+    patient.archived_by = staff.get("uid")
+    record(db, staff, "patient.archived", patient_id=patient.id)
+    db.commit()
+    return patient_detail(db, patient)
+
+
+@router.post(
+    "/patients/{patient_id}/restore",
+    response_model=PatientDetail,
+    responses={**STAFF_ERRORS, **NOT_FOUND, 409: {"description": "Not archived"}},
+)
+def restore_patient(patient_id: UUID, staff: dict = Depends(current_staff), db: Session = Depends(get_db)):
+    """Bring an archived patient back into the lists. A patient who never enrolled needs a new code,
+    as archiving cancelled theirs."""
+    patient = find_patient(db, patient_id)
+    if patient.archived_at is None:
+        raise HTTPException(status.HTTP_409_CONFLICT, "This patient isn't archived.")
+    patient.archived_at = None
+    patient.archived_by = None
+    record(db, staff, "patient.restored", patient_id=patient.id)
+    db.commit()
+    return patient_detail(db, patient)
+
+
+@router.post(
+    "/patients/{patient_id}/delete",
+    status_code=status.HTTP_204_NO_CONTENT,
+    response_class=Response,
+    responses={
+        401: {"description": "Not signed in to Firebase"},
+        403: {"description": "Not an admin"},
+        **NOT_FOUND,
+        409: {"description": "Not archived yet"},
+        422: {"description": "The name typed doesn't match"},
+    },
+)
+def delete_patient(
+    patient_id: UUID, body: DeletePatient, admin: dict = Depends(current_admin), db: Session = Depends(get_db)
+):
+    """Delete an archived patient for good, admins only: every record (monitoring data, the clinical
+    record, the enrollment, the patient), the stored watch data and the engine's hours. It can't be
+    undone. The admin types the patient's full name to confirm. The audit log keeps one entry, IDs only."""
+    patient = find_patient(db, patient_id)
+    if patient.archived_at is None:
+        raise HTTPException(status.HTTP_409_CONFLICT, "Archive this patient before deleting them.")
+    if body.confirm_name.strip().casefold() != patient.full_name.strip().casefold():
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "The name doesn't match this patient's.")
+    copies = chunk_copies()
+    if copies is not None:
+        copies.delete_patient(patient.id)
+    if settings.engine_store:
+        delete_engine_hours(settings.engine_store, patient.id)
+    counts = delete_for_good(db, patient)
+    record(db, admin, "patient.deleted", patient_id=patient_id, detail=f"{sum(counts.values())} rows")
+    db.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)

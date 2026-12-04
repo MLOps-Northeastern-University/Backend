@@ -19,19 +19,23 @@ from app.config import settings
 from app.models import (
     Alert,
     Appointment,
+    ClinicianNote,
     DoseEvent,
     Enrollment,
     LabResult,
     Message,
     ModelStatus,
+    NoteAddendum,
     Patient,
     PatientRequest,
     Prediction,
+    Prescription,
     ProfileChange,
     QuestionnaireResponse,
     Reading,
     Recording,
     StaffThreadRead,
+    Visit,
     WatchChunk,
     WristHour,
     as_utc,
@@ -96,6 +100,30 @@ def purge_patient(db: Session, patient: Patient) -> dict[str, int]:
         enrollment.push_token = None
         enrollment.code_hash = None
         enrollment.purged_at = utc_now()
+    return counts
+
+
+def delete_for_good(db: Session, patient: Patient) -> dict[str, int]:
+    """Delete everything about the patient: the monitoring data (purge_patient's tables), then the
+    clinical record (notes and their addenda, visits, prescriptions), the enrollment and the patient.
+    Returns how many rows went from each table. The caller deletes the stored watch copies and the
+    engine's hours, and commits. The audit log keeps its entries (IDs only, no foreign key)."""
+    counts = purge_patient(db, patient)
+    patient_id = patient.id
+    notes = select(ClinicianNote.id).where(ClinicianNote.patient_id == patient_id)
+    for table, where in (
+        (NoteAddendum, NoteAddendum.note_id.in_(notes)),
+        (ClinicianNote, ClinicianNote.patient_id == patient_id),
+        (Visit, Visit.patient_id == patient_id),
+        (Prescription, Prescription.patient_id == patient_id),
+        (Enrollment, Enrollment.patient_id == patient_id),
+    ):
+        result = db.execute(delete(table).where(where))
+        counts[table.__tablename__] = result.rowcount or 0
+    db.flush()
+    db.expunge_all()
+    result = db.execute(delete(Patient).where(Patient.id == patient_id))
+    counts[Patient.__tablename__] = result.rowcount or 0
     return counts
 
 

@@ -66,6 +66,13 @@ class Patient(Base):
     # Firebase ID of the staff member who created this patient (empty for test scripts)
     created_by: Mapped[str | None] = mapped_column(String(128))
 
+    # Archived by the care team (POST /v1/staff/patients/{id}/archive): out of the lists, the
+    # notifications, the inbox and the appointment queue, every record kept, and restorable. Only
+    # an archived patient can be deleted for good (admins only).
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Firebase ID of the staff member who archived them
+    archived_by: Mapped[str | None] = mapped_column(String(128))
+
     enrollment: Mapped["Enrollment"] = relationship(back_populates="patient")
 
 
