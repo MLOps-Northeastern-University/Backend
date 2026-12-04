@@ -166,7 +166,7 @@ def test_too_few_patients_is_never_drift(db, five_patients, tmp_path, monkeypatc
 def test_a_release_without_a_reference_isnt_checked(db):
     from app.scoring import drift
     released = Release(version=1, model_id="parkinsons-risk-v1", candidate="window_logistic", stats={})
-    assert drift.check(db, released, datetime(2026, 11, 10).date()) == {"psi": None, "hours": 0, "report": None}
+    assert drift.check(db, released, datetime(2026, 11, 10).date()) == {"psi": None, "hours": 0, "report": None, "psis": {}}
 
 
 # ---- the released version, read from the registry ------------------------------------------------------
@@ -224,3 +224,28 @@ def test_the_backstop_scores_through_the_engine(db, patient, monkeypatch, capsys
     with pytest.raises(SystemExit) as stopped:
         runpy.run_module("scripts.score_hours", run_name="__main__")
     assert stopped.value.code == 0 and "1 hours for 1 patients" in capsys.readouterr().out
+
+
+def test_dyskinesia_and_tremor_drift_ask_for_a_retrain_too(db, five_patients, tmp_path, monkeypatch):
+    """A release with a reference for each output: P(OFF) as in training, but P(any tremor) is 0 every hour."""
+    from app.scoring import drift
+    monkeypatch.setattr(drift.settings, "drift_reports", str(tmp_path))
+    released = drift_model()
+    ref = released.stats["prediction_reference"]
+    released.stats["prediction_references"] = {"p_off": ref, "p_dyskinetic": ref, "p_any_tremor": ref}
+    night0 = datetime(2026, 11, 10, tzinfo=UTC)
+    for i in range(3):
+        store_night(db, five_patients, night0 + timedelta(days=i), p_off_value="training")
+        result = drift.check(db, released, (night0 + timedelta(days=i)).date())
+    assert set(result["psis"]) == {"psi_p_off", "psi_p_dyskinetic", "psi_p_any_tremor"}
+    assert result["psis"]["psi_p_off"] < drift.PSI_LIMIT < result["psis"]["psi_p_any_tremor"]
+    report = json.loads(open(result["report"], encoding="utf-8").read())
+    assert report["metric"] in ("psi_p_any_tremor", "psi_p_dyskinetic") and len(report["nights"]) == 3
+
+
+def test_an_old_release_checks_p_off_only(db, five_patients, tmp_path, monkeypatch):
+    from app.scoring import drift
+    monkeypatch.setattr(drift.settings, "drift_reports", str(tmp_path))
+    store_night(db, five_patients, datetime(2026, 11, 10, tzinfo=UTC), p_off_value="training")
+    result = drift.check(db, drift_model(), datetime(2026, 11, 10).date())
+    assert set(result["psis"]) == {"psi_p_off"}

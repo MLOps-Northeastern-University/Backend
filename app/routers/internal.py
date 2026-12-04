@@ -37,7 +37,9 @@ def _engine():
 def _score(db: Session, patient: Patient, engine, now) -> dict:
     """Score one patient's hours to score, with the hour so far. Raises EngineError if the engine can't."""
     try:
-        stored = score_patient(db, patient, engine, engine.model()["model_id"], now, so_far=True)
+        served = engine.model()
+        stored = score_patient(db, patient, engine, served["model_id"], now, so_far=True,
+                               needs=tuple(served.get("needs") or ()))
     except EngineRefused as exc:
         db.rollback()
         logger.warning("not scoring %s: %s", patient.id, exc)

@@ -318,3 +318,57 @@ def test_check_in_and_prediction_sent_by_the_app_are_matched(client, db, sign_in
     found = metrics(db)
 
     assert found[(MODEL, "off_recall", "all")].value == 1.0
+
+
+# ---- the server's states and tremor against the check-ins -----------------------------------------------
+
+SLIGHT_DYS = "Slight dyskinesia (a little extra movement)"
+
+
+def server_score(db, who, hour, p_off, p_dys, tremor_probs, model_id="parkinsons-risk-v2"):
+    db.add(Prediction(
+        patient_id=who.id, client_id=str(uuid4()), model_id=model_id, pack_id="parkinsons", source="server",
+        made_at=hour + timedelta(minutes=70), hour_start=hour, final=True,
+        output={"worn": True, "p_off": p_off, "p_dyskinetic": p_dys, "p_asleep": 0.0,
+                "p_any_tremor": 1 - tremor_probs[0], "tremor_score": tremor_probs[1] + 2 * tremor_probs[2],
+                "probs": {"tremor_now": tremor_probs}},
+        payload={},
+    ))
+    db.commit()
+
+
+def test_the_servers_states_and_tremor_are_measured_with_their_tables(db):
+    who = patient(db)
+    # (P(OFF), P(dyskinetic), tremor probs) against (movement answer, tremor answer)
+    hours = [((0.7, 0.1, [0.8, 0.1, 0.1]), (OFF, "None")),          # OFF right, no tremor right
+             ((0.1, 0.1, [0.2, 0.7, 0.1]), (GOOD, "Slight")),       # ON right, slight right
+             ((0.1, 0.6, [0.9, 0.05, 0.05]), (SLIGHT_DYS, "Severe")),  # dyskinetic right, severe missed
+             ((0.6, 0.1, [0.1, 0.2, 0.7]), (SLIGHT_DYS, "Severe"))]    # said OFF, was dyskinetic; severe right
+    for k, ((p_off, p_dys, tremor), (said, shaking)) in enumerate(hours):
+        server_score(db, who, HOUR + timedelta(hours=k), p_off, p_dys, tremor)
+        check_in(db, who, said, HOUR + timedelta(hours=k), tremor=shaking)
+
+    found = metrics(db)
+    model = "parkinsons-risk-v2"
+    state = found[(model, "state_balanced_accuracy", "all")]
+    assert state.details["classes"] == ["off", "on", "dyskinetic"]
+    assert state.details["matrix"] == [[1, 0, 0], [0, 1, 0], [1, 0, 1]]      # rows: check-in, columns: model
+    assert state.value == pytest.approx((1 + 1 + 0.5) / 3)
+    assert found[(model, "dyskinetic_recall", "all")].value == 0.5
+    tremor = found[(model, "tremor_balanced_accuracy", "all")]
+    assert tremor.details["matrix"] == [[1, 0, 0], [0, 1, 0], [1, 0, 1]]
+    assert tremor.value == pytest.approx((1 + 1 + 0.5) / 3)
+    assert found[(model, "tremor_recall", "all")].value == pytest.approx(2 / 3)   # any tremor: 2 of 3 caught
+
+
+def test_a_dbs_group_is_written_like_sex_and_age(db):
+    register(db)
+    for k in range(MIN_PATIENTS):
+        for dbs in (True, False):
+            who = patient(db)
+            who.dbs = dbs
+            db.commit()
+            predict(db, who, 0.9, HOUR + timedelta(hours=k))
+            check_in(db, who, OFF, HOUR + timedelta(hours=k))
+    found = metrics(db)
+    assert found[(MODEL, "accuracy", "dbs=yes")].value == 1.0 and found[(MODEL, "accuracy", "dbs=no")].value == 1.0

@@ -80,13 +80,25 @@ class ScoringStatus(BaseModel):
     hours_last_24h: int
 
 
+class DriftOutput(BaseModel):
+    """One output's drift: P(OFF), P(dyskinetic) or P(any tremor) (app/scoring/drift.py, OUTPUTS)."""
+    output: str                    # p_off, p_dyskinetic, p_any_tremor
+    metric: str                    # psi_<output>
+    checked: bool                  # False when the release has no reference for it
+    latest_night: date | None
+    latest_psi: float | None
+    nights_over: int
+
+
 class DriftStatus(BaseModel):
+    # P(OFF)'s, as before; outputs has every output's, P(OFF) first. Any of them over the rule asks for a retrain.
     checked: bool                  # False when the release has no prediction reference
     latest_night: date | None
     latest_psi: float | None
     nights_over: int
     nights_needed: int
     limit: float
+    outputs: list[DriftOutput] = []
 
 
 class AlertCounts(BaseModel):
@@ -232,6 +244,18 @@ def monitoring_status(admin: dict = Depends(current_admin), db: Session = Depend
     last_scored = db.scalar(select(func.max(Prediction.received_at)).where(Prediction.source == "server"))
     hours_24h = db.scalar(select(func.count()).select_from(Prediction).where(
         Prediction.source == "server", Prediction.final.is_(True), Prediction.hour_start >= now - timedelta(hours=24)))
+    outputs = []
+    for output in drift.OUTPUTS:
+        name = f"psi_{output}"
+        newest = None
+        if model_id:
+            newest = db.scalar(select(ModelMetric).where(ModelMetric.model_id == model_id, ModelMetric.name == name)
+                               .order_by(ModelMetric.night.desc()).limit(1))
+        outputs.append(DriftOutput(
+            output=output, metric=name,
+            checked=release is None or drift.reference_stats(release.stats, output) is not None,
+            latest_night=newest.night if newest else None, latest_psi=newest.value if newest else None,
+            nights_over=drift.nights_over(db, model_id, newest.night, name) if newest else 0))
     latest = None
     if model_id:
         latest = db.scalar(select(ModelMetric).where(ModelMetric.model_id == model_id, ModelMetric.name == drift.METRIC)
@@ -248,7 +272,7 @@ def monitoring_status(admin: dict = Depends(current_admin), db: Session = Depend
         drift=DriftStatus(checked=checked, latest_night=latest.night if latest else None,
                           latest_psi=latest.value if latest else None,
                           nights_over=drift.nights_over(db, model_id, latest.night) if latest else 0,
-                          nights_needed=drift.MIN_NIGHTS, limit=drift.PSI_LIMIT),
+                          nights_needed=drift.MIN_NIGHTS, limit=drift.PSI_LIMIT, outputs=outputs),
         alerts=AlertCounts(open=open_count, acknowledged=acked),
     )
 
