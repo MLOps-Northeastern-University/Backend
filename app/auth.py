@@ -131,6 +131,13 @@ def current_staff(user: dict = Depends(hospital_user)) -> dict:
     return user
 
 
+def current_doctor(user: dict = Depends(current_staff)) -> dict:
+    """Staff check 3, for what only a doctor may do, such as deleting a patient for good."""
+    if user.get("role") != "doctor":
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Only doctors can do this.")
+    return user
+
+
 def current_admin(user: dict = Depends(hospital_user)) -> dict:
     """Staff check 2, for the admin area: an admin."""
     if user.get("role") != "admin":

@@ -18,8 +18,10 @@ depends_on: str | Sequence[str] | None = None
 def upgrade() -> None:
     op.add_column('patients', sa.Column('archived_at', sa.DateTime(timezone=True), nullable=True))
     op.add_column('patients', sa.Column('archived_by', sa.String(length=128), nullable=True))
+    op.add_column('patients', sa.Column('restored_at', sa.DateTime(timezone=True), nullable=True))
 
 
 def downgrade() -> None:
+    op.drop_column('patients', 'restored_at')
     op.drop_column('patients', 'archived_by')
     op.drop_column('patients', 'archived_at')

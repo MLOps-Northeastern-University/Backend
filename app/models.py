@@ -68,10 +68,13 @@ class Patient(Base):
 
     # Archived by the care team (POST /v1/staff/patients/{id}/archive): out of the lists, the
     # notifications, the inbox and the appointment queue, every record kept, and restorable. Only
-    # an archived patient can be deleted for good (admins only).
+    # an archived patient can be deleted for good (doctors only).
     archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    # Firebase ID of the staff member who archived them
+    # Firebase ID of the staff member who archived them, or "auto" when the nightly job did
+    # (ARCHIVE_AFTER_DAYS after monitoring ended)
     archived_by: Mapped[str | None] = mapped_column(String(128))
+    # When they were last restored: the nightly job doesn't archive them again for the same ending
+    restored_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     enrollment: Mapped["Enrollment"] = relationship(back_populates="patient")
 

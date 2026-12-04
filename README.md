@@ -427,7 +427,7 @@ Staff endpoints need a `nurse` or `doctor` role; `/v1/admin` needs `admin`, and 
 
 **Pushes** (`app/push.py`, on with `PUSH_ENABLED=true`): `new_message` (a message, an answered request), `checkin_requested`, `care_plan_changed` (prescription, monitoring days, watch wrist, care team, appointments), `lab_added`, `model_available` (a rollout or rollback) and `enrollment_ended`. A push carries only its type. A push that fails is logged and dropped; the app's hourly sync covers it.
 
-**Data deletion** (`app/retention.py`, nightly `scripts/end_and_purge.py`): ends monitoring whose days have run out, and `DATA_RETENTION_DAYS` (30 by default; 0 deletes at the next run) after monitoring ends, deletes everything the phone sent and everything sent to it. The care team's clinical record stays: the patient as registered, prescriptions, visits and signed notes. `--dry-run` says what it would do.
+**Data deletion** (`app/retention.py`, nightly `scripts/end_and_purge.py`): ends monitoring whose days have run out, archives patients `ARCHIVE_AFTER_DAYS` (1 by default) after their monitoring ended (out of the portal's lists and notifications, restorable; staff can also archive by hand, and doctors can then delete a patient for good), and `DATA_RETENTION_DAYS` (30 by default; 0 deletes at the next run) after monitoring ends, deletes everything the phone sent and everything sent to it. The care team's clinical record stays: the patient as registered, prescriptions, visits and signed notes. `--dry-run` says what it would do.
 
 ## Checks
 

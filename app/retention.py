@@ -4,6 +4,10 @@ Monitoring ends in one of three ways: the patient stops sharing in the app, the 
 the portal, or the monitoring window (monitoring_days from enrollment) runs out, which
 scripts/end_and_purge.py checks every night.
 
+ARCHIVE_AFTER_DAYS (1) after it ends, the same script archives the patient: out of the care
+portal's lists and notifications, every record kept, restorable. A patient restored after that isn't
+archived again for the same ending. Staff can also archive (and doctors delete) by hand.
+
 DATA_RETENTION_DAYS after it ends, the same script deletes everything the phone sent and everything
 sent to the phone: watch data, wrist hours, readings, check-ins, doses, model results, messages,
 requests, appointments, labs and alerts. What stays is the care team's own clinical record: the
@@ -12,7 +16,7 @@ no patient IDs, so they stay too. The app deletes its own copy as soon as monito
 """
 from datetime import timedelta
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, or_, select
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -101,6 +105,32 @@ def purge_patient(db: Session, patient: Patient) -> dict[str, int]:
         enrollment.code_hash = None
         enrollment.purged_at = utc_now()
     return counts
+
+
+AUTO = "auto"           # archived_by when the nightly job archived the patient
+
+
+def archive_ended(db: Session) -> list[Patient]:
+    """Archive every patient whose monitoring ended ARCHIVE_AFTER_DAYS ago or more, unless already
+    archived or restored since it ended. Returns them. The caller commits."""
+    now = utc_now()
+    cutoff = now - timedelta(days=settings.archive_after_days)
+    patients = list(
+        db.scalars(
+            select(Patient)
+            .join(Patient.enrollment)
+            .where(
+                Enrollment.status == "ended",
+                Enrollment.ended_at <= cutoff,
+                Patient.archived_at.is_(None),
+                or_(Patient.restored_at.is_(None), Patient.restored_at < Enrollment.ended_at),
+            )
+        )
+    )
+    for patient in patients:
+        patient.archived_at = now
+        patient.archived_by = AUTO
+    return patients
 
 
 def delete_for_good(db: Session, patient: Patient) -> dict[str, int]:

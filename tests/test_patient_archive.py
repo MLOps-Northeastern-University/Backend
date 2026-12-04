@@ -1,4 +1,4 @@
-"""Archiving a patient (any clinician, restorable) and deleting one for good (admins only, archived first)."""
+"""Archiving a patient (any clinician, restorable) and deleting one for good (doctors only, archived first)."""
 import uuid
 
 import pytest
@@ -80,14 +80,42 @@ def test_archived_patients_leave_the_notifications_and_the_inbox_but_keep_their_
     assert own.status_code == 200
 
 
-def test_only_an_admin_can_delete_and_only_an_archived_patient(client):
+def test_the_nightly_job_archives_a_day_after_monitoring_ends_and_not_again_once_restored(client, db, monkeypatch):
+    from datetime import timedelta
+
+    from app.config import settings
+    from app.retention import archive_ended
+
+    patient_id = ended_patient(client)
+    active = enrolled_patient(client, headers={"Authorization": "Bearer dev-phone-2"}, full_name="Still Going")
+    monkeypatch.setattr(settings, "archive_after_days", 1)
+    assert archive_ended(db) == []                                     # ended just now
+
+    pid = uuid.UUID(patient_id)
+    enrollment = db.get(Patient, pid).enrollment
+    enrollment.ended_at = enrollment.ended_at - timedelta(days=2)
+    db.commit()
+    archived = archive_ended(db)
+    db.commit()
+    assert [str(p.id) for p in archived] == [patient_id]
+    assert db.get(Patient, pid).archived_by == "auto"
+    assert listed(client) == {active}
+
+    client.post(f"/v1/staff/patients/{patient_id}/restore", headers=DOCTOR)
+    db.expire_all()
+    assert archive_ended(db) == []                                     # restored after it ended: stays
+    assert patient_id in listed(client)
+
+
+def test_only_a_doctor_can_delete_and_only_an_archived_patient(client):
     patient_id = ended_patient(client)
     body = {"confirm_name": "Maria Alvarez"}
-    assert client.post(f"/v1/staff/patients/{patient_id}/delete", json=body, headers=DOCTOR).status_code == 403
-    not_archived = client.post(f"/v1/staff/patients/{patient_id}/delete", json=body, headers=ADMIN)
+    not_archived = client.post(f"/v1/staff/patients/{patient_id}/delete", json=body, headers=DOCTOR)
     assert not_archived.status_code == 409
     client.post(f"/v1/staff/patients/{patient_id}/archive", headers=DOCTOR)
-    wrong = client.post(f"/v1/staff/patients/{patient_id}/delete", json={"confirm_name": "Maria"}, headers=ADMIN)
+    for someone in (NURSE, ADMIN):
+        assert client.post(f"/v1/staff/patients/{patient_id}/delete", json=body, headers=someone).status_code == 403
+    wrong = client.post(f"/v1/staff/patients/{patient_id}/delete", json={"confirm_name": "Maria"}, headers=DOCTOR)
     assert wrong.status_code == 422
 
 
@@ -103,7 +131,7 @@ def test_deleting_removes_every_record_and_keeps_one_audit_entry(client, db):
     client.post(f"/v1/staff/patients/{patient_id}/archive", headers=DOCTOR)
 
     deleted = client.post(f"/v1/staff/patients/{patient_id}/delete", json={"confirm_name": " maria alvarez "},
-                          headers=ADMIN)
+                          headers=DOCTOR)
     assert deleted.status_code == 204, deleted.text
 
     pid = uuid.UUID(patient_id)

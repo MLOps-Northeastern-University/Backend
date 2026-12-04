@@ -116,6 +116,8 @@ class Settings(BaseSettings):
     # Days a patient's monitoring data is kept after monitoring ends, then deleted by
     # scripts/end_and_purge.py. Visits and signed notes are clinical records and are kept.
     data_retention_days: int = 30
+    # Days after monitoring ends before the patient is archived (scripts/end_and_purge.py)
+    archive_after_days: int = 1
 
     # Laptop only, never on Cloud Run. Accept bearer tokens starting with "dev-"
     # as anonymous patients without asking Firebase, so a phone can test against

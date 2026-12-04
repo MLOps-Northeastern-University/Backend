@@ -9,7 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, contains_eager
 
 from app.audit import record
-from app.auth import current_admin, current_staff
+from app.auth import current_doctor, current_staff
 from app.chunk_copies import chunk_copies
 from app.config import settings
 from app.engine_store import delete_patient as delete_engine_hours
@@ -75,7 +75,7 @@ class EndMonitoring(BaseModel):
 
 
 class DeletePatient(BaseModel):
-    """The patient's full name, typed by the admin as they see it, to confirm. In the body, so it
+    """The patient's full name, typed by the doctor as they see it, to confirm. In the body, so it
     stays out of URLs and logs."""
 
     confirm_name: str = Field(min_length=1, max_length=200)
@@ -429,7 +429,8 @@ def end_monitoring_now(
 )
 def archive_patient(patient_id: UUID, staff: dict = Depends(current_staff), db: Session = Depends(get_db)):
     """Archive a patient: out of the patient list, the notifications, the inbox and the appointment
-    queue, with every record kept. Not while monitoring is active: end it first. A code the patient
+    queue, with every record kept. Not while monitoring is active: end it first. The nightly job also
+    archives patients ARCHIVE_AFTER_DAYS (1) after their monitoring ends. A code the patient
     hasn't used stops working. POST .../restore undoes it."""
     patient = find_patient(db, patient_id)
     if patient.archived_at is not None:
@@ -460,6 +461,7 @@ def restore_patient(patient_id: UUID, staff: dict = Depends(current_staff), db: 
         raise HTTPException(status.HTTP_409_CONFLICT, "This patient isn't archived.")
     patient.archived_at = None
     patient.archived_by = None
+    patient.restored_at = utc_now()
     record(db, staff, "patient.restored", patient_id=patient.id)
     db.commit()
     return patient_detail(db, patient)
@@ -471,18 +473,18 @@ def restore_patient(patient_id: UUID, staff: dict = Depends(current_staff), db: 
     response_class=Response,
     responses={
         401: {"description": "Not signed in to Firebase"},
-        403: {"description": "Not an admin"},
+        403: {"description": "Not a doctor"},
         **NOT_FOUND,
         409: {"description": "Not archived yet"},
         422: {"description": "The name typed doesn't match"},
     },
 )
 def delete_patient(
-    patient_id: UUID, body: DeletePatient, admin: dict = Depends(current_admin), db: Session = Depends(get_db)
+    patient_id: UUID, body: DeletePatient, doctor: dict = Depends(current_doctor), db: Session = Depends(get_db)
 ):
-    """Delete an archived patient for good, admins only: every record (monitoring data, the clinical
+    """Delete an archived patient for good, doctors only: every record (monitoring data, the clinical
     record, the enrollment, the patient), the stored watch data and the engine's hours. It can't be
-    undone. The admin types the patient's full name to confirm. The audit log keeps one entry, IDs only."""
+    undone. The doctor types the patient's full name to confirm. The audit log keeps one entry, IDs only."""
     patient = find_patient(db, patient_id)
     if patient.archived_at is None:
         raise HTTPException(status.HTTP_409_CONFLICT, "Archive this patient before deleting them.")
@@ -494,6 +496,6 @@ def delete_patient(
     if settings.engine_store:
         delete_engine_hours(settings.engine_store, patient.id)
     counts = delete_for_good(db, patient)
-    record(db, admin, "patient.deleted", patient_id=patient_id, detail=f"{sum(counts.values())} rows")
+    record(db, doctor, "patient.deleted", patient_id=patient_id, detail=f"{sum(counts.values())} rows")
     db.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)

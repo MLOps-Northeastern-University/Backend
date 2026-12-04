@@ -19,7 +19,7 @@ from app.config import settings
 from app.db import SessionLocal
 from app.engine_store import delete_patient as delete_engine_hours
 from app.push import notify_token
-from app.retention import due_for_purge, purge_patient, window_ended
+from app.retention import archive_ended, due_for_purge, purge_patient, window_ended
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 dry_run = "--dry-run" in sys.argv[1:]
@@ -28,6 +28,7 @@ copies = chunk_copies()
 with SessionLocal() as db:
     copied = sync(db, copies, dry_run=dry_run) if copies is not None else None
     ended = window_ended(db)
+    archived = archive_ended(db)
     patients = due_for_purge(db)
     counts = {}
     for patient in patients:
@@ -49,6 +50,8 @@ if copied is not None:
     print(f"{verb} {copied} watch chunk(s) missing from the engine's copy.")
 verb = "Would end" if dry_run else "Ended"
 print(f"{verb} {len(ended)} monitoring window(s) that ran out.")
+verb = "Would archive" if dry_run else "Archived"
+print(f"{verb} {len(archived)} patient(s) whose monitoring ended {settings.archive_after_days}+ day(s) ago.")
 verb = "Would delete" if dry_run else "Deleted"
 for patient_id, rows in counts.items():
     # IDs and counts only, never names
